@@ -14,6 +14,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+      <EmbeddedResource Include="appsettings.json" LogicalName="DerevenkaBot.appsettings.json" />
       <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
       <None Update="appsettings.Local.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
     </ItemGroup>

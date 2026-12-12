@@ -1,5 +1,7 @@
 **/bin/
 **/obj/
+.tools/
+artifacts/
 **/data/
 **/TestResults/
 .idea/

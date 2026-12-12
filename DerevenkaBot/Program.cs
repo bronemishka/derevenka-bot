@@ -7,6 +7,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 var builder = Host.CreateApplicationBuilder(args);
+using var defaultSettings = typeof(Program).Assembly.GetManifestResourceStream("DerevenkaBot.appsettings.json")
+    ?? throw new InvalidOperationException("Не найдена встроенная конфигурация.");
+builder.Configuration.AddJsonStream(defaultSettings);
 builder.Configuration.AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.json"), optional: true)
     .AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.Local.json"), optional: true)
     .AddJsonFile("appsettings.Local.json", optional: true).AddUserSecrets<Program>(optional: true).AddEnvironmentVariables().AddCommandLine(args);
