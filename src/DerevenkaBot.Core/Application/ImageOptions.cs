@@ -13,7 +13,8 @@ public sealed class ImageOptions
     public string StoragePath { get; set; } = "./data/image-generation";
     public int RetentionDays { get; set; } = 30;
     public int DraftMinutes { get; set; } = 15;
-    public int MaxInputImages { get; set; } = 4;
+    public const int MaximumInputImages = 4;
+    public int MaxInputImages { get; set; } = MaximumInputImages;
     public int MaxInputFileMb { get; set; } = 15;
     public long MaxPixels { get; set; } = 40_000_000;
     public int MaxConcurrentJobs { get; set; } = 2;
@@ -49,7 +50,7 @@ public sealed class ImageOptions
         Check(MaxConcurrentJobsPerUser >= 1, nameof(MaxConcurrentJobsPerUser), MaxConcurrentJobsPerUser, "от 1");
         Check(MaxInputFileMb is >= 1 and <= 20, nameof(MaxInputFileMb), MaxInputFileMb, "от 1 до 20");
         Check(MaxPixels >= 1, nameof(MaxPixels), MaxPixels, "от 1");
-        Check(MaxInputImages is >= 1 and <= 4, nameof(MaxInputImages), MaxInputImages, "от 1 до 4");
+        Check(MaxInputImages is >= 1 and <= MaximumInputImages, nameof(MaxInputImages), MaxInputImages, $"от 1 до {MaximumInputImages}");
         Check(LeaseSeconds >= 15, nameof(LeaseSeconds), LeaseSeconds, "от 15");
         Check(MaxAttempts >= 1, nameof(MaxAttempts), MaxAttempts, "от 1");
         Check(RetentionDays >= 1, nameof(RetentionDays), RetentionDays, "от 1");

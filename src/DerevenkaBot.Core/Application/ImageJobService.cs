@@ -37,18 +37,29 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         if (input != null && !s.Assets.Any(x => x.Id == input && x.Owner == c.Actor))
             return new(false, Texts.Unavailable);
         if (input == null && source != null) input = source.ResultAssetId;
-        var newSession = c.StartNew || source != null || input != null || session == null;
-        var parent = !newSession ? session?.Head : null;
-        if (input == null && !c.StartNew && parent != null)
-            input = s.Generations.Find(x => x.Id == parent)?.ResultAssetId;
         var draft = s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(c.Actor) && x.ExpiresAt > now);
-        if (input == null && !c.StartNew && draft != null) { input = draft.AssetId; newSession = true; parent = null; }
-        if (c.RequireImage && input == null) return new(false, Texts.MissingImage);
+        var uploadKey = c.UploadKey;
+        if (input == null && source == null && uploadKey == null && (c.UseDraft || !c.StartNew) && draft != null)
+        {
+            uploadKey = draft.UploadKey;
+            if (uploadKey == null) input = draft.AssetId;
+        }
+        var upload = uploadKey == null ? null : s.Uploads.Find(x => x.Id == uploadKey && x.ExpiresAt > now &&
+            (x.Owner == c.Actor || !c.Actor.IsPrivate && x.Owner.ChatId == c.Actor.ChatId && x.AlbumId != null &&
+                c.ReplyMessageId is { } selected && x.Files.ContainsKey(selected)));
+        if (uploadKey != null && upload == null) return new(false, Texts.Unavailable);
+        if (upload != null && upload.Files.Count > options.MaxInputImages) return new(false, Texts.TooManyImages(options.MaxInputImages));
+        if (upload != null && upload.Files.Values.Any(f => f == null)) return new(false, Texts.InvalidFile);
+        var continueActiveSession = !c.StartNew && source == null && input == null && upload == null;
+        var parent = continueActiveSession ? session?.Head : null;
+        if (parent != null)
+            input = s.Generations.Find(x => x.Id == parent)?.ResultAssetId;
+        if ((c.RequireImage || source != null) && input == null && upload == null) return new(false, Texts.MissingImage);
         if (input is { } asset && !s.Assets.Any(x => x.Id == asset && x.ExpiresAt > now)) return new(false, Texts.Unavailable);
         if (options.LimitsEnabled && s.Jobs.Count(x => x.Status is JobStatus.Queued or JobStatus.Generating or JobStatus.Ready or JobStatus.Publishing) >= options.MaxPendingJobs)
             return new(false, Texts.QueueFull);
         // Pending continuation has no immutable result yet. Reject it rather than silently edit an older head.
-        if (!c.StartNew && source == null && c.InputAssetId == null && s.Jobs.Any(x => x.Actor == c.Actor &&
+        if (continueActiveSession && s.Jobs.Any(x => x.Actor == c.Actor &&
             x.Status is JobStatus.Queued or JobStatus.Generating or JobStatus.Ready or JobStatus.Publishing)) return new(false, Texts.Busy);
         var zone = TimeZoneInfo.FindSystemTimeZoneById(options.CounterTimeZone);
         var localNow = TimeZoneInfo.ConvertTime(now, zone);
@@ -64,7 +75,7 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
                 ? new DateTime(localNow.Year, localNow.Month, 1).AddMonths(1) : localNow.Date.AddDays(1);
             return new(false, $"Лимит исчерпан. Следующий сброс: {next:dd.MM HH:mm} ({options.CounterTimeZone}). /usage — расходы.");
         }
-        if (newSession)
+        if (!continueActiveSession || session == null)
         {
             session = new ImageSession { Owner = c.Actor };
             s.Sessions.Add(session);
@@ -73,12 +84,12 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         }
         var generation = new ImageGeneration
         {
-            SessionId = session!.Id, ParentGenerationId = parent, SourceGenerationId = source?.Id,
-            Prompt = c.Prompt, InputAssets = input is { } id ? [id] : [],
+            SessionId = session.Id, ParentGenerationId = parent, SourceGenerationId = source?.Id,
+            Prompt = c.Prompt, InputAssets = input is { } id ? [id] : [], UploadKey = uploadKey,
             Model = options.DefaultModel, Quality = options.DefaultQuality, Size = options.DefaultSize
         };
         var job = new ImageJob { IdempotencyKey = c.Key, GenerationId = generation.Id, Actor = c.Actor,
-            MessageId = c.MessageId, SessionVersion = session.Version, NextAttemptAt = now };
+            MessageId = c.MessageId, SessionVersion = session.Version, NextAttemptAt = upload?.ReadyAt ?? now };
         s.Generations.Add(generation); s.Jobs.Add(job);
         s.Usage.Add(new UsageRecord { Id = job.Id, UserId = c.Actor.UserId, ReservedUsd = options.ReservationUsd, PricingVersion = options.PricingVersion });
         if (draft != null) s.Drafts[s.Drafts.IndexOf(draft)] = draft with { ExpiresAt = now };

@@ -40,7 +40,10 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
             }
             foreach (var expired in s.Jobs.Where(x => x.LeaseUntil < now && x.Status is JobStatus.Generating or JobStatus.Publishing))
             {
-                expired.Status = expired.Status == JobStatus.Generating ? JobStatus.Unknown : JobStatus.Ready;
+                // A pending upload means its normalization has never committed, so the model hasn't been called.
+                expired.Status = expired.Status == JobStatus.Publishing ? JobStatus.Ready :
+                    s.Generations.Single(g => g.Id == expired.GenerationId).UploadKey != null ? JobStatus.Queued : JobStatus.Unknown;
+                expired.LeaseOwner = null;
                 expired.ErrorCode = "lease_expired";
             }
             var running = s.Jobs.Where(x => x.Status is JobStatus.Generating or JobStatus.Publishing).ToList();
@@ -51,6 +54,11 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
                 !running.Any(y => s.Generations.Single(g => g.Id == y.GenerationId).SessionId ==
                     s.Generations.Single(g => g.Id == x.GenerationId).SessionId));
             if (next == null) return null;
+            if (next.Status == JobStatus.Queued && s.Generations.Single(g => g.Id == next.GenerationId).UploadKey is { } uploadKey)
+            {
+                var upload = s.Uploads.Find(x => x.Id == uploadKey);
+                if (upload != null) upload.Sealed = true;
+            }
             next.Status = next.Status == JobStatus.Queued ? JobStatus.Generating : JobStatus.Publishing;
             next.LeaseOwner = owner; next.LeaseUntil = now.AddSeconds(options.LeaseSeconds);
             if (next.Status == JobStatus.Generating) next.Attempts++; else next.PublishAttempts++;
@@ -90,6 +98,8 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
         try
         {
             var generation = db.Run(s => s.Generations.Single(x => x.Id == job.GenerationId));
+            if (generation.UploadKey is { } uploadKey)
+                generation.InputAssets = await new TelegramImageInputs(db, options, assets, telegram).SaveInputsAsync(job, owner, uploadKey, ct);
             var inputs = new List<ProviderAsset>();
             foreach (var id in generation.InputAssets)
             {
@@ -141,7 +151,13 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
                 if (!uncertain && !retry) s.Usage.Single(x => x.Id == job.Id).Released = true;
                 return true;
             });
-            if (!retry) await Notify(job, uncertain ? Texts.Unknown : Texts.Failure, ct);
+            if (!retry) await Notify(job, error?.Code switch
+            {
+                "input_count" => Texts.TooManyImages(options.MaxInputImages),
+                "input_incomplete" => Texts.IncompleteAlbum,
+                "input_file" => Texts.InvalidFile,
+                _ => uncertain ? Texts.Unknown : Texts.Failure
+            }, ct);
         }
     }
     private async Task Publish(ImageJob job, string owner, CancellationToken ct)

@@ -3,7 +3,11 @@ namespace DerevenkaBot.Core.Domain;
 public sealed record Actor(long ChatId, long UserId, bool IsPrivate);
 public sealed record InputFile(string FileId, string? MimeType, long? Size);
 public sealed record ImageCommand(string Key, Actor Actor, int MessageId, string Prompt,
-    bool StartNew = false, bool RequireImage = false, int? ReplyMessageId = null, Guid? InputAssetId = null);
+    bool StartNew = false, bool RequireImage = false, int? ReplyMessageId = null, Guid? InputAssetId = null)
+{
+    public string? UploadKey { get; init; }
+    public bool UseDraft { get; init; }
+}
 public sealed record EnqueueResult(bool Accepted, string Text, Guid? JobId = null);
 public enum JobStatus { Queued, Generating, Ready, Publishing, Completed, Failed, Cancelled, Unknown }
 public sealed class ImageSession
@@ -31,6 +35,7 @@ public sealed class ImageGeneration
     public string Quality { get; set; } = "";
     public string Size { get; set; } = "";
     public List<Guid> InputAssets { get; set; } = [];
+    public string? UploadKey { get; set; }
     public Guid? ResultAssetId { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -70,8 +75,26 @@ public sealed class UsageRecord
     public string? ProviderRequestId { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
-public sealed record Draft(string Id, Guid AssetId, DateTimeOffset ExpiresAt);
-public sealed record PromptReply(string Id, Actor Owner, int MessageId, string Action, int? SourceMessageId, DateTimeOffset ExpiresAt);
+public sealed record Draft(string Id, Guid AssetId, DateTimeOffset ExpiresAt)
+{
+    public string? UploadKey { get; init; }
+}
+public sealed record PromptReply(string Id, Actor Owner, int MessageId, string Action, int? SourceMessageId, DateTimeOffset ExpiresAt)
+{
+    public string? UploadKey { get; init; }
+    public Guid? InputAssetId { get; init; }
+}
+public sealed class ImageUpload
+{
+    public required string Id { get; init; }
+    public required Actor Owner { get; init; }
+    public string? AlbumId { get; init; }
+    public SortedDictionary<int, InputFile?> Files { get; init; } = [];
+    public DateTimeOffset ReadyAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public bool Sealed { get; set; }
+    public bool Handled { get; set; }
+}
 public enum BotPanel { Home, Usage, Access, Identity, Privacy, Locked, Images }
 public enum AccessRequestStatus { Pending, Approved, Declined }
 public enum GenerationProgressMode { StatusMessage, NativeDraft }

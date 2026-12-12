@@ -78,6 +78,16 @@ public sealed class ImageStatusTests : IDisposable
         Assert.Equal(100, db.Run(s => s.Jobs.Single().StatusMessageId));
     }
     [Fact]
+    public async Task LateQueueAcknowledgementPreservesTheAlbumLimitMessage()
+    {
+        db.Run(s => { s.Jobs[0].Status = JobStatus.Failed; s.Jobs[0].ErrorCode = "input_count"; return true; });
+        var message = Texts.TooManyImages(2);
+        await Status().NotifyAsync(job.Id, message, default);
+        await Status().AcknowledgeAsync(job.Id, 10, default);
+        Assert.Equal(message, Assert.Single(telegram.Sent)); Assert.Empty(telegram.Edited);
+        Assert.Equal(new[] { 10 }, telegram.Deleted);
+    }
+    [Fact]
     public async Task ConcurrentUiUpdatesFromSeparateServiceInstancesDoNotCreateDuplicateStatuses()
     {
         await Status().AcknowledgeAsync(job.Id, 10, default);

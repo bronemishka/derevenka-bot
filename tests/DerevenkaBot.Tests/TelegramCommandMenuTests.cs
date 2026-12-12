@@ -18,7 +18,7 @@ public sealed class TelegramCommandMenuTests
         {
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             if (request.RequestUri!.AbsolutePath.EndsWith("/getMyCommands"))
-                return Response("[{\"command\":\"legacy\",\"description\":\"Команда другого модуля\"}]");
+                return Response("""[{"command":"legacy","description":"Команда другого модуля"},{"command":"edit","description":"Изменить фото"},{"command":"ai_edit","description":"Старая команда"}]""");
             if (request.RequestUri.AbsolutePath.EndsWith("/setMyCommands")) registrations.Add(body.RootElement.Clone());
             if (request.RequestUri.AbsolutePath.EndsWith("/setChatMenuButton"))
             {
@@ -38,7 +38,8 @@ public sealed class TelegramCommandMenuTests
             Assert.Equal(names.Length, names.Distinct().Count());
             Assert.Contains("legacy", names);
             Assert.Contains("chat", names);
-            Assert.Contains("imagine", names); Assert.Contains("edit", names); Assert.Contains("reset", names);
+            Assert.Contains("imagine", names); Assert.Contains("reset", names);
+            Assert.DoesNotContain("edit", names); Assert.DoesNotContain("ai_edit", names);
             Assert.Contains("usage", names); Assert.Contains("help", names); Assert.Contains("ai_id", names);
             Assert.All(commands, c => Assert.InRange(c.GetProperty("description").GetString()!.Length, 1, 256));
             var scope = registration.GetProperty("scope");

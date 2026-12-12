@@ -28,6 +28,7 @@ public sealed class TelegramPollingWorker(ITelegramBotClient client, TelegramOpt
                     logger.LogInformation("Telegram polling connected");
                     connected = true;
                 }
+                handler.BufferAlbums(updates);
                 foreach (var update in updates)
                 {
                     await handler.HandleAsync(update, stoppingToken);

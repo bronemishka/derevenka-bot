@@ -225,19 +225,24 @@ public sealed class ImageModuleTests : IDisposable
         Assert.Equal(Texts.OwnerRequired, Assert.Single(telegram.SentTexts));
     }
     [Fact]
-    public async Task PhotoCaptionThenExplicitEditUsesLastResultAndPlainTextIsIgnored()
+    public async Task PhotoWithOrdinaryCaptionWaitsForImagineAndIsConsumedOnce()
     {
         telegram.DownloadBytes = (await provider.GenerateAsync(new("fake", "", [], "medium", "1024x1024", null, "", Guid.NewGuid()), default)).Bytes;
         var handler = Handler();
         var photo = JsonSerializer.SerializeToElement(new { update_id = 101, message = new { message_id = 11,
             chat = new { id = 1, type = "private" }, from = new { id = 1 }, caption = "измени фон",
             photo = new[] { new { file_id = "file" } } } });
-        await handler.HandleAsync(photo, default); await Complete();
+        await handler.HandleAsync(photo, default); await handler.HandleAsync(photo, default);
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(db.Run(s => s.Prompts)); Assert.Empty(telegram.Downloaded);
+        Assert.Contains("/imagine", Assert.Single(telegram.SentTexts));
         Assert.False(await handler.HandleAsync(Update("ещё ярче", 102, true), default));
-        Assert.Single(db.Run(s => s.Generations));
-        await handler.HandleAsync(Update("/edit ещё ярче", 103, true), default);
-        Assert.All(db.Run(s => s.Generations), x => Assert.Single(x.InputAssets));
-        Assert.NotNull(db.Run(s => s.Generations.Last().ParentGenerationId));
+        await handler.HandleAsync(Update("/imagine ещё ярче", 103, true), default); await Complete();
+        Assert.Single(db.Run(s => s.Generations.Single().InputAssets));
+        Assert.Equal("file", Assert.Single(telegram.Downloaded));
+        await handler.HandleAsync(Update("/imagine новый пейзаж", 104, true), default);
+        Assert.Empty(db.Run(s => s.Generations.Last().InputAssets));
+        Assert.Null(db.Run(s => s.Generations.Last().UploadKey));
+        Assert.Null(db.Run(s => s.Generations.Last().ParentGenerationId));
     }
     [Fact]
     public async Task ForgedPrivateCallbackDoesNotResetOtherUser()
@@ -371,13 +376,15 @@ public sealed class ImageModuleTests : IDisposable
         Assert.Empty(db.Run(s => s.Jobs));
     }
     [Fact]
-    public async Task PlainInstructionInReplyToRawPhotoWorksWithoutEditCommand()
+    public async Task ReplyToRawPhotoRequiresImagineAndUsesTheSelectedFile()
     {
         telegram.DownloadBytes = (await provider.GenerateAsync(new("fake", "", [], "medium", "1024x1024", null, "", Guid.NewGuid()), default)).Bytes;
-        var update = JsonSerializer.SerializeToElement(new { update_id = 1117, message = new { message_id = 1117,
-            chat = new { id = -100, type = "supergroup" }, from = new { id = 1 }, text = "добавь снег",
+        JsonElement Reply(string text, int id) => JsonSerializer.SerializeToElement(new { update_id = id, message = new { message_id = id,
+            chat = new { id = -100, type = "supergroup" }, from = new { id = 1 }, text,
             reply_to_message = new { message_id = 11, photo = new[] { new { file_id = "file" } } } } });
-        await Handler().HandleAsync(update, default);
+        Assert.False(await Handler().HandleAsync(Reply("добавь снег", 1117), default));
+        Assert.Empty(db.Run(s => s.Jobs));
+        await Handler().HandleAsync(Reply("/imagine добавь снег", 1118), default); await Complete();
         Assert.Single(db.Run(s => s.Generations.Single().InputAssets));
         Assert.Equal("добавь снег", db.Run(s => s.Generations.Single().Prompt));
     }
@@ -390,13 +397,12 @@ public sealed class ImageModuleTests : IDisposable
         telegram.DownloadBytes = (await provider.GenerateAsync(new("fake", "", [], "medium", "1024x1024", null, "", Guid.NewGuid()), default)).Bytes;
         var photo = JsonSerializer.SerializeToElement(new { update_id = 1119, message = new { message_id = 1119,
             chat = new { id = 1, type = "private" }, from = new { id = 1 }, caption = "добавь кота", photo = new[] { new { file_id = "file" } } } });
-        await Handler().HandleAsync(photo, default);
+        await Handler().HandleAsync(photo, default); await Complete();
         Assert.Single(db.Run(s => s.Generations.Single().InputAssets));
         Assert.Null(new ImageConversationService(db).FindActive(actor));
     }
     [Theory]
     [InlineData("/imagine", "new")]
-    [InlineData("/edit", "edit")]
     [InlineData("/ai_allow", "allow")]
     [InlineData("/ai_revoke", "revoke")]
     public async Task MenuCommandWithoutArgumentsAsksForInputInsteadOfStartingAi(string command, string action)
@@ -407,18 +413,236 @@ public sealed class ImageModuleTests : IDisposable
         Assert.Equal(action, db.Run(s => s.Prompts.Single().Action));
         Assert.Single(telegram.SentTexts); Assert.Empty(db.Run(s => s.Jobs));
     }
-    [Fact]
-    public async Task PhotoWithoutCaptionRequestsInstructionAndReplyUsesSavedDraftInGroup()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AlbumPartsSurviveRestartAndDuplicatesAndReachOneEditInMessageOrder(bool commandInCaption)
     {
+        await PreparePhotos();
+        var third = Media(Alice, 123, "third", group: "trip");
+        var first = Media(Alice, 121, "first", commandInCaption ? "/imagine@TestBot собери три фото" : "отпуск", "trip");
+        await Handler().HandleAsync(third, default);
+        await Handler().HandleAsync(first, default);
+        await Handler().HandleAsync(first, default);
+        if (!commandInCaption)
+        {
+            Assert.Empty(db.Run(s => s.Usage));
+            await Handler().HandleAsync(Update("/ai_imagine собери три фото", 124), default);
+        }
+        Assert.False(await Worker().ProcessOneAsync(default));
+        db.Migrate();
+        await Handler().HandleAsync(Media(Alice, 122, "second", group: "trip"), default);
+        await Handler().HandleAsync(third, default);
+        Assert.Empty(telegram.Downloaded);
+        var model = new RecordingProvider(provider);
+        FinishAlbumWindow();
+        Assert.True(await Worker(model).ProcessOneAsync(default));
+        Assert.True(await Worker(model).ProcessOneAsync(default));
+        await Handler().HandleAsync(first, default);
+        Assert.Equal(new[] { "first", "second", "third" }, telegram.Downloaded);
+        Assert.Equal(3, Assert.Single(model.Edits).InputAssets.Count);
+        Assert.Empty(model.Drawings);
+        Assert.Single(db.Run(s => s.Jobs)); Assert.Single(db.Run(s => s.Usage));
+        Assert.Equal("собери три фото", db.Run(s => s.Generations.Single().Prompt));
+        Assert.Single(telegram.Published);
+    }
+    [Fact]
+    public async Task SeparateUploadsStayWithTheirSenderAndChatUntilImagine()
+    {
+        await PreparePhotos();
+        await Handler().HandleAsync(Media(Alice, 200, "a"), default);
+        await Handler().HandleAsync(Media(Bob, 201, "b"), default);
+        await Handler().HandleAsync(Media(new(1, 1, true), 202, "private"), default);
+        var second = Media(Alice, 203, "c", "другая подпись");
+        await Handler().HandleAsync(second, default); await Handler().HandleAsync(second, default);
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(telegram.Downloaded);
+        await Handler().HandleAsync(Update("/imagine объедини фото", 204), default); await Complete();
+        Assert.Equal(new[] { "a", "c" }, telegram.Downloaded);
+        Assert.Equal(2, db.Run(s => s.Generations.Single().InputAssets.Count));
+        Assert.Equal(2, db.Run(s => s.Drafts.Count(x => x.ExpiresAt > DateTimeOffset.UtcNow)));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImagineInPhotoOrDocumentCaptionUsesAttachmentAndNeverThePreviousDraft(bool document)
+    {
+        await PreparePhotos();
+        var actor = new Actor(1, 1, true);
+        await Handler().HandleAsync(Media(actor, 208, "old"), default);
+        await Handler().HandleAsync(Media(actor, 209, "attached", "/ai_imagine@TestBot замени фон",
+            mime: document ? "image/png" : null), default);
+        var model = new RecordingProvider(provider);
+        Assert.True(await Worker(model).ProcessOneAsync(default));
+        Assert.Equal("attached", Assert.Single(telegram.Downloaded));
+        Assert.Single(Assert.Single(model.Edits).InputAssets);
+        Assert.Empty(model.Drawings);
+    }
+    [Theory]
+    [InlineData("сделай фон зимним")]
+    [InlineData("/imagine сделай фон зимним")]
+    public async Task BareImagineOnPhotoKeepsSourceUntilInstruction(string instruction)
+    {
+        await PreparePhotos();
+        var actor = new Actor(1, 1, true);
+        var photo = Media(actor, 215, "source", "/imagine");
+        await Handler().HandleAsync(photo, default); await Handler().HandleAsync(photo, default);
+        Assert.Single(telegram.SentTexts); Assert.Empty(db.Run(s => s.Jobs));
+        db.Migrate();
+        await Handler().HandleAsync(Update(instruction, 216, true), default); await Complete();
+        Assert.Equal("source", Assert.Single(telegram.Downloaded));
+        Assert.Equal("сделай фон зимним", db.Run(s => s.Generations.Single().Prompt));
+        Assert.Null(new ImageConversationService(db).FindActive(actor));
+    }
+    [Fact]
+    public async Task ImagineReplyToEarlierPublicResultUsesOriginalAndPreservesAuthorsSession()
+    {
+        await Enqueue("one"); await Complete(); await Enqueue("two"); await Complete();
+        var old = db.Run(s => s.Generations.First());
+        var authorSession = db.Run(s => s.Active.Single().SessionId);
+        Assert.False(await Handler().HandleAsync(PromptAnswer(Bob, telegram.Published[0], "здорово", 240), default));
+        await Handler().HandleAsync(PromptAnswer(Bob, telegram.Published[0], "/imagine", 241), default);
+        var prompt = new ImageConversationService(db).FindActive(Bob)!;
+        await Handler().HandleAsync(PromptAnswer(Bob, prompt.MessageId, "/imagine добавь дом", 242), default);
+        var edit = db.Run(s => s.Generations.Last());
+        Assert.Equal(old.Id, edit.SourceGenerationId); Assert.Equal(old.ResultAssetId, Assert.Single(edit.InputAssets));
+        Assert.Empty(telegram.Downloaded);
+        Assert.Equal(authorSession, db.Run(s => s.Active.Single(x => x.Id == DatabaseState.ActorKey(Alice)).SessionId));
+    }
+    [Theory]
+    [InlineData("/edit")]
+    [InlineData("/ai_edit@TestBot замени фон")]
+    public async Task RetiredEditPointsToImagineWithoutStartingOrConsumingDraft(string command)
+    {
+        await Handler().HandleAsync(Media(Alice, 220, "keep"), default);
+        await Handler().HandleAsync(Update(command, 221), default);
+        Assert.Equal(Texts.ImagineInstead, Assert.Single(telegram.SentTexts));
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(db.Run(s => s.Prompts));
+        Assert.True(db.Run(s => s.Drafts.Single().ExpiresAt > DateTimeOffset.UtcNow));
+    }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InvalidAlbumNeverSendsAPartialEditAndReleasesReservation(bool tooMany)
+    {
+        await PreparePhotos();
+        if (tooMany) options.MaxInputImages = 1;
+        await Handler().HandleAsync(Media(Alice, 230, "valid", "/imagine сделай коллаж", "test"), default);
+        await Handler().HandleAsync(Media(Alice, 231, "broken", group: "test"), default);
+        FinishAlbumWindow();
+        Assert.True(await Worker().ProcessOneAsync(default));
+        Assert.Equal(JobStatus.Failed, db.Run(s => s.Jobs.Single().Status)); Assert.True(db.Run(s => s.Usage.Single().Released));
+        Assert.Equal(0, provider.Calls); Assert.Empty(telegram.Published);
+        Assert.Equal(tooMany ? Texts.TooManyImages(1) : Texts.InvalidFile, telegram.StatusEdits.Last().Text);
+        Assert.Empty(db.Run(s => s.Assets.Where(x => x.ExpiresAt > DateTimeOffset.UtcNow).ToList()));
+    }
+    [Fact]
+    public async Task UnsupportedDocumentWithImagineNeverFallsBackToTextGeneration()
+    {
+        await Handler().HandleAsync(Media(Alice, 235, "doc", "/imagine поправь", mime: "application/pdf"), default);
+        Assert.Equal(Texts.InvalidFile, Assert.Single(telegram.SentTexts));
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(telegram.Downloaded);
+    }
+    [Fact]
+    public async Task ReplyToPublicAlbumUsesAllItsImagesOnlyInTheSelectedChat()
+    {
+        await PreparePhotos();
+        await Handler().HandleAsync(Media(Alice, 250, "first", group: "group1"), default);
+        await Handler().HandleAsync(Media(Alice, 251, "second", group: "group1"), default);
+        var uploadKey = db.Run(s => s.Uploads.Single().Id);
+        var noReply = await jobs.EnqueueAsync(new("no-reply", Bob, 252, "test", true) { UploadKey = uploadKey }, default);
+        Assert.False(noReply.Accepted);
+        var privateChat = await jobs.EnqueueAsync(new("other-chat", new(2, 2, true), 253, "test", true, ReplyMessageId: 250)
+            { UploadKey = uploadKey }, default);
+        Assert.False(privateChat.Accepted);
+        var reply = JsonSerializer.SerializeToElement(new { update_id = 254, message = new { message_id = 254,
+            chat = new { id = Bob.ChatId, type = "supergroup" }, from = new { id = Bob.UserId }, text = "/imagine",
+            reply_to_message = new { message_id = 250, media_group_id = "group1", photo = new[] { new { file_id = "first" } } } } });
+        await Handler().HandleAsync(reply, default);
+        var prompt = new ImageConversationService(db).FindActive(Bob)!;
+        await Handler().HandleAsync(PromptAnswer(Bob, prompt.MessageId, "сделай коллаж", 255), default);
+        FinishAlbumWindow(); await Complete();
+        Assert.Equal(new[] { "first", "second" }, telegram.Downloaded);
+        Assert.Equal(Bob, db.Run(s => s.Jobs.Single().Actor));
+    }
+    [Fact]
+    public async Task LegacyDraftIsBoundToBareImagineEvenIfItExpiresWhileUserIsTyping()
+    {
+        await PreparePhotos();
+        var asset = await assets.SaveAsync(new MemoryStream(telegram.DownloadBytes), "image/png", default);
+        db.Run(s =>
+        {
+            s.Assets[0] = asset with { Owner = Alice };
+            s.Drafts.Add(new(DatabaseState.ActorKey(Alice), asset.Id, DateTimeOffset.UtcNow.AddMinutes(2)));
+            return true;
+        });
+        await Handler().HandleAsync(Update("/imagine", 260), default);
+        var prompt = new ImageConversationService(db).FindActive(Alice)!;
+        db.Run(s => { s.Drafts[0] = s.Drafts[0] with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1) }; return true; });
+        await Handler().HandleAsync(PromptAnswer(Alice, prompt.MessageId, "добавь туман", 261), default);
+        Assert.Equal(asset.Id, Assert.Single(db.Run(s => s.Generations.Single().InputAssets)));
+        Assert.Empty(telegram.Downloaded);
+    }
+    [Fact]
+    public async Task RestartDuringUploadResumesAndProviderRetryReusesNormalizedFiles()
+    {
+        await PreparePhotos();
+        await Handler().HandleAsync(Media(Alice, 265, "image", "/imagine закат"), default);
+        db.Run(s =>
+        {
+            var job = s.Jobs.Single(); job.Status = JobStatus.Generating;
+            job.LeaseUntil = DateTimeOffset.UtcNow.AddSeconds(-1); job.LeaseOwner = "stopped";
+            return true;
+        });
+        await Worker(new ErrorProvider(retry: true, unknown: false)).ProcessOneAsync(default);
+        Assert.Equal(JobStatus.Queued, db.Run(s => s.Jobs.Single().Status));
+        Assert.Null(db.Run(s => s.Generations.Single().UploadKey));
+        FinishAlbumWindow();
+        await Complete();
+        Assert.Equal("image", Assert.Single(telegram.Downloaded));
+        Assert.Equal(1, provider.Calls); Assert.Single(telegram.Published);
+    }
+    [Fact]
+    public async Task CancelDiscardsPendingImagesAndNextImagineDrawsFromScratch()
+    {
+        await Handler().HandleAsync(Media(Alice, 270, "cancelled"), default);
+        await Handler().HandleAsync(Update("/cancel", 271), default);
+        await Handler().HandleAsync(Update("/imagine новый сюжет", 272), default);
+        var model = new RecordingProvider(provider);
+        await Worker(model).ProcessOneAsync(default);
+        Assert.Empty(Assert.Single(model.Drawings).InputAssets); Assert.Empty(model.Edits); Assert.Empty(telegram.Downloaded);
+    }
+    [Fact]
+    public async Task ReplayedPassivePhotoCannotAnswerALaterImaginePromptWithItsOldCaption()
+    {
+        var actor = new Actor(1, 1, true);
+        var photo = Media(actor, 275, "portrait", "наша собака");
+        await Handler().HandleAsync(photo, default);
+        await Handler().HandleAsync(Update("/imagine", 276, true), default);
+        var prompt = new ImageConversationService(db).FindActive(actor)!;
+        await Handler().HandleAsync(photo, default);
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(telegram.Downloaded);
+        Assert.Equal(prompt, new ImageConversationService(db).FindActive(actor));
+        await Handler().HandleAsync(Update("нарисуй её акварелью", 277, true), default);
+        Assert.Equal("нарисуй её акварелью", db.Run(s => s.Generations.Single().Prompt));
+    }
+    [Fact]
+    public async Task GroupUploadWaitsForImagineAndTakesPriorityOverPastResult()
+    {
+        await Enqueue("previous"); await Complete();
+        var previous = db.Run(s => s.Generations.Single());
         telegram.DownloadBytes = (await provider.GenerateAsync(new("fake", "", [], "medium", "1024x1024", null, "", Guid.NewGuid()), default)).Bytes;
         var photo = JsonSerializer.SerializeToElement(new { update_id = 901, message = new { message_id = 11,
             chat = new { id = -100, type = "supergroup" }, from = new { id = 1 }, photo = new[] { new { file_id = "file" } } } });
         await Handler().HandleAsync(photo, default);
-        Assert.Empty(db.Run(s => s.Jobs));
-        var prompt = db.Run(s => s.Prompts.Single());
-        var asset = db.Run(s => s.Drafts.Single().AssetId);
-        await Handler().HandleAsync(PromptAnswer(Alice, prompt.MessageId, "сделай фон зимним", 902), default);
-        Assert.Equal(asset, Assert.Single(db.Run(s => s.Generations.Single().InputAssets)));
+        Assert.Single(db.Run(s => s.Jobs));
+        Assert.Empty(db.Run(s => s.Prompts));
+        await Handler().HandleAsync(Update("/imagine сделай фон зимним", 902), default); await Complete();
+        var edit = db.Run(s => s.Generations.Last());
+        Assert.NotEqual(previous.ResultAssetId, Assert.Single(edit.InputAssets));
+        Assert.Equal("file", Assert.Single(telegram.Downloaded));
+        Assert.Null(edit.ParentGenerationId);
+        Assert.NotEqual(previous.SessionId, edit.SessionId);
+        Assert.Equal("auto", edit.Size);
     }
     [Fact]
     public async Task NewPictureButtonRequestsPromptWithoutChargingAndReplyStartsNewSession()
@@ -542,6 +766,23 @@ public sealed class ImageModuleTests : IDisposable
     private static JsonElement Callback(string data, Actor actor, int messageId, int updateId) => JsonSerializer.SerializeToElement(new {
         update_id = updateId, callback_query = new { id = "callback-" + updateId, data, from = new { id = actor.UserId },
             message = new { message_id = messageId, chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" } } } });
+    private static JsonElement Media(Actor actor, int id, string file, string? caption = null, string? group = null, string? mime = null)
+    {
+        var message = new Dictionary<string, object> { ["message_id"] = id, ["from"] = new { id = actor.UserId },
+            ["chat"] = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" } };
+        if (mime == null) message["photo"] = new[] { new { file_id = "thumbnail" }, new { file_id = file } };
+        else message["document"] = new { file_id = file, mime_type = mime };
+        if (caption != null) message["caption"] = caption;
+        if (group != null) message["media_group_id"] = group;
+        return JsonSerializer.SerializeToElement(new { update_id = id, message });
+    }
+    private async Task PreparePhotos() => telegram.DownloadBytes = (await new FakeImageProvider().GenerateAsync(
+        new("fake", "", [], "medium", "auto", null, "", Guid.NewGuid()), default)).Bytes;
+    private void FinishAlbumWindow() => db.Run(s =>
+    {
+        foreach (var job in s.Jobs.Where(j => j.Status == JobStatus.Queued)) job.NextAttemptAt = DateTimeOffset.UtcNow;
+        return true;
+    });
     private static JsonElement PromptAnswer(Actor actor, int promptId, string text, int updateId) => JsonSerializer.SerializeToElement(new {
         update_id = updateId, message = new { message_id = updateId, text, from = new { id = actor.UserId },
             chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" },
@@ -562,6 +803,15 @@ public sealed class ImageModuleTests : IDisposable
         { Started.SetResult(); await Continue.Task.WaitAsync(ct); return await inner.GenerateAsync(request, ct); }
         public Task<ImageProviderResult> EditAsync(ImageProviderRequest request, CancellationToken ct) => GenerateAsync(request, ct);
     }
+    private sealed class RecordingProvider(FakeImageProvider inner) : IImageGenerationProvider
+    {
+        public List<ImageProviderRequest> Drawings { get; } = [];
+        public List<ImageProviderRequest> Edits { get; } = [];
+        public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct)
+        { Drawings.Add(request); return inner.GenerateAsync(request, ct); }
+        public Task<ImageProviderResult> EditAsync(ImageProviderRequest request, CancellationToken ct)
+        { Edits.Add(request); return inner.EditAsync(request, ct); }
+    }
     private sealed class ErrorProvider(bool retry, bool unknown) : IImageGenerationProvider
     {
         public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct) => throw new ProviderException("test", retry, unknown);
@@ -577,11 +827,16 @@ public sealed class ImageModuleTests : IDisposable
         public bool FailPresentation { get; set; }
         public string? CallbackText { get; private set; }
         public byte[] DownloadBytes { get; set; } = [];
+        public List<string> Downloaded { get; } = [];
         public Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct)
         { SentTexts.Add(text); return Task.FromResult(99); }
         public Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct)
         { if (FailPublish) throw new IOException(); var id = 1000 + Published.Count; Published.Add(id); return Task.FromResult(id); }
-        public Task<Stream> DownloadAsync(InputFile file, CancellationToken ct) => Task.FromResult<Stream>(new MemoryStream(DownloadBytes));
+        public Task<Stream> DownloadAsync(InputFile file, CancellationToken ct)
+        {
+            Downloaded.Add(file.FileId);
+            return Task.FromResult<Stream>(new MemoryStream(file.FileId == "broken" ? [] : DownloadBytes));
+        }
         public Task AnswerCallbackAsync(string id, string text, CancellationToken ct) { CallbackText = text; return Task.CompletedTask; }
         public Task<int> RequestReplyAsync(Actor actor, int messageId, string text, CancellationToken ct)
         { SentTexts.Add(text); return Task.FromResult(2000 + SentTexts.Count); }

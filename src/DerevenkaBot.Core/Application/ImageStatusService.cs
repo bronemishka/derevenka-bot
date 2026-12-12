@@ -30,6 +30,8 @@ public sealed class ImageStatusService(ImageDatabase db, ITelegramGateway telegr
                     JobStatus.Ready or JobStatus.Publishing => Texts.Publishing,
                     JobStatus.Completed => Texts.Delivered,
                     JobStatus.Unknown => Texts.Unknown,
+                    JobStatus.Failed when current.ErrorCode?.StartsWith("input_", StringComparison.Ordinal) == true =>
+                        current.LastStatusText ?? Texts.InvalidFile,
                     _ => Texts.Failure }, true, ct);
         }, jobId, ct);
     }
@@ -49,9 +51,10 @@ public sealed class ImageStatusService(ImageDatabase db, ITelegramGateway telegr
         var job = db.Run(s => s.Jobs.Single(x => x.Id == jobId));
         if (job.NativeProgress && (text == Texts.Publishing || text == Texts.Delivered))
         { await HideAsync(job, ct); return; }
-        if (text == Texts.Failure || text == Texts.Unknown)
+        var terminalError = job.Status is JobStatus.Failed or JobStatus.Unknown || text == Texts.Failure || text == Texts.Unknown;
+        if (terminalError)
             db.Run(s => { s.Jobs.Single(x => x.Id == jobId).NativeProgress = false; return true; });
-        await UpdateAsync(jobId, text, text == Texts.Failure || text == Texts.Unknown, ct);
+        await UpdateAsync(jobId, text, terminalError, ct);
     }, jobId, ct);
     private async Task HideAsync(ImageJob job, CancellationToken ct)
     {

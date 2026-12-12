@@ -13,8 +13,7 @@ public sealed class TelegramCommandMenu(ITelegramBotClient client, ImageOptions 
     private static BotCommand[] PublicCommands =>
     [
         new() { Command = "chat", Description = "Задать вопрос — продолжай ответом на сообщение бота" },
-        new() { Command = "imagine", Description = "Создать изображение — добавь описание" },
-        new() { Command = "edit", Description = "Изменить фото — добавь инструкцию" },
+        new() { Command = "imagine", Description = "Нарисовать по описанию или изменить приложенные фото" },
         new() { Command = "reset", Description = "Начать разговор и картинки заново" },
         new() { Command = "cancel", Description = "Отменить ввод описания или ID" },
         new() { Command = "usage", Description = "Посмотреть количество запросов и расходы" },
@@ -80,5 +79,6 @@ public sealed class TelegramCommandMenu(ITelegramBotClient client, ImageOptions 
     }
 
     private static BotCommand[] Merge(IEnumerable<BotCommand> existing, IEnumerable<BotCommand> commands) =>
-        existing.Concat(commands).GroupBy(x => x.Command, StringComparer.Ordinal).Select(x => x.Last()).ToArray();
+        existing.Where(x => x.Command is not ("edit" or "ai_edit")).Concat(commands)
+            .GroupBy(x => x.Command, StringComparer.Ordinal).Select(x => x.Last()).ToArray();
 }

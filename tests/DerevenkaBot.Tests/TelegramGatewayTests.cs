@@ -86,7 +86,7 @@ public sealed class TelegramGatewayTests
             Assert.Contains(hint, WebUtility.HtmlDecode(html));
             var rows = json.RootElement.GetProperty("reply_markup").GetProperty("inline_keyboard");
             Assert.Equal("ai:ui:new", rows[0][0].GetProperty("callback_data").GetString());
-            Assert.Equal("ai:ui:edit", rows[0][1].GetProperty("callback_data").GetString());
+            Assert.Equal(1, rows[0].GetArrayLength());
             Assert.Equal("ai:ui:help", rows[1][0].GetProperty("callback_data").GetString());
             return Success();
         }));

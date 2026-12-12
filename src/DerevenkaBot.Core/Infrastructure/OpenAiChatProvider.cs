@@ -22,7 +22,7 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
             instructions = "Ты — дружелюбный помощник Telegram-бота #деревенька. Отвечай на языке собеседника, " +
                 "по умолчанию по-русски. Помогай с вопросами, объяснениями и идеями. Пиши понятно, без HTML-разметки. " +
                 "Не утверждай, что проверил интернет: доступ к поиску не подключён. Если не знаешь, скажи об этом. " +
-                "Для создания картинки предложи /imagine с описанием, для изменения — /edit с инструкцией.",
+                "Для картинок предложи /imagine с описанием. Для изменения можно приложить фото или альбом либо ответить этой командой на картинку.",
             input = messages.Select(x => new { role = x.Role, content = x.Content }),
             max_output_tokens = options.MaxOutputTokens,
             stream = true,

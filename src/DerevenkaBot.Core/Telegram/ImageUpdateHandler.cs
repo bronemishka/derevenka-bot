@@ -12,8 +12,22 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private readonly ImageAccessService access = new(db, options);
     private readonly ImageConversationService conversation = new(db);
     private readonly AccessRequestService requests = new(db, options);
+    private readonly TelegramImageInputs uploads = new(db, options, assets, telegram);
     public Task<bool> HandleAsync(global::Telegram.Bot.Types.Update update, CancellationToken ct) =>
         HandleAsync(JsonSerializer.SerializeToElement(update, global::Telegram.Bot.JsonBotAPI.Options), ct);
+    internal void BufferAlbums(IEnumerable<global::Telegram.Bot.Types.Update> updates)
+    {
+        if (!options.Enabled) return;
+        // Record parts in the same getUpdates response before any Telegram acknowledgement can delay a sibling.
+        foreach (var update in updates)
+        {
+            if (update.Message is not { MediaGroupId: { } group, From: { IsBot: false } sender } message) continue;
+            var actor = new Actor(message.Chat.Id, sender.Id, message.Chat.Type == global::Telegram.Bot.Types.Enums.ChatType.Private);
+            if (access.IsAllowed(actor))
+                uploads.Remember(actor, message.Id, group,
+                    GetFile(JsonSerializer.SerializeToElement(message, global::Telegram.Bot.JsonBotAPI.Options)), bufferOnly: true);
+        }
+    }
     public async Task<bool> HandleAsync(JsonElement update, CancellationToken ct)
     {
         if (!options.Enabled) return false;
@@ -39,18 +53,22 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         }
         int? replyId = message.TryGetProperty("reply_to_message", out var reply) ? reply.GetProperty("message_id").GetInt32() : null;
         var file = GetFile(message);
+        var albumId = message.TryGetProperty("media_group_id", out var album) ? album.GetString() : null;
+        if ((file != null || albumId != null) && db.Run(s => s.Updates.Any(x => x.Id == key))) return true;
+        var explicitImagine = command == "/imagine";
+        var useActivePrompt = explicitImagine || actor.IsPrivate && command == "";
         var replyPrompt = replyId != null ? conversation.FindReply(actor.ChatId, replyId.Value) :
-            actor.IsPrivate && command == "" ? conversation.FindActive(actor) : null;
+            useActivePrompt ? conversation.FindActive(actor) : null;
         // A pending /chat invitation also requires an explicit Reply.
         if (replyId == null && replyPrompt?.Action == "chat") replyPrompt = null;
-        if (command == "" && replyPrompt != null)
+        if (replyPrompt != null && (command == "" || explicitImagine && replyPrompt.Action is "new" or "edit"))
         {
             if (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow)
             {
                 await telegram.SendTextAsync(actor.ChatId, messageId, replyPrompt.Owner != actor ? Texts.Denied : Texts.PromptExpired, ct);
                 return true;
             }
-            command = replyPrompt.Action switch { "chat" => "/chat", "new" => "/imagine", "allow" => "/allow", "revoke" => "/revoke", _ => "/edit" };
+            command = replyPrompt.Action switch { "chat" => "/chat", "allow" => "/allow", "revoke" => "/revoke", _ => "/imagine" };
             if (command is "/allow" or "/revoke" && message.TryGetProperty("forward_origin", out _))
             {
                 var forwardedUser = GetReplyUserId(message);
@@ -58,13 +76,11 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ReplyUserUnavailable, ct); return true; }
                 prompt = forwardedUser.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
-            if (command == "/imagine" && file != null) command = "/edit";
             replyId = replyPrompt.SourceMessageId;
         }
-        var knownReply = replyId != null && db.Run(s => s.Messages.Any(x => x.ChatId == actor.ChatId && x.MessageId == replyId));
-        var photoReply = replyId != null && GetFile(reply) != null;
+        else if (explicitImagine) replyPrompt = null;
         var chatReply = replyId != null && chats?.IsReply(actor, replyId.Value) == true;
-        if (command == "" && file == null && !message.TryGetProperty("document", out _) && !knownReply && !photoReply && !chatReply) return false;
+        if (command == "" && file == null && albumId == null && !message.TryGetProperty("document", out _) && !chatReply) return false;
         if (command == "/request_access")
         { await RequestAccess(actor, from, messageId, key, ct); return true; }
         if (command == "/requests")
@@ -91,7 +107,10 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             return true;
         }
         if (!access.IsAllowed(actor))
-        { await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true; }
+        {
+            if (!actor.IsPrivate && command == "" && !chatReply) return false;
+            await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true;
+        }
         if (command == "/chat" || command == "" && chatReply && file == null)
         {
             if (chats?.Enabled != true)
@@ -126,52 +145,63 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 ? Texts.Help + (access.IsOwner(actor.UserId) ? Texts.AdminHelp : "") : jobs.Usage(actor),
                 command == "/help" ? BotPanel.Home : BotPanel.Usage, access.IsOwner(actor.UserId), ct); return true;
         }
-        if (command is "/imagine" or "/edit" && prompt.Length == 0 && file == null &&
-            (replyId == null || knownReply || GetFile(reply) == null))
+        if (command == "/edit")
         {
-            if (MarkCallback(key)) await Ask(actor, messageId, command == "/imagine" ? "new" : "edit",
-                command == "/edit" && knownReply ? replyId : null, ct);
+            if (MarkCallback(key)) await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ImagineInstead, ct);
             return true;
         }
-        if (message.TryGetProperty("media_group_id", out _))
-        { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.InvalidFile, ct); return true; }
         if (db.Run(s => s.Jobs.Any(x => x.IdempotencyKey == key) || s.Updates.Any(x => x.Id == key))) return true;
-        Guid? input = null;
-        var sourceFile = file ?? (command is "/edit" or "" && photoReply && !knownReply ? GetFile(reply) : null);
-        if (sourceFile != null)
+        var knownReply = replyId != null && db.Run(s => s.Messages.Any(x => x.ChatId == actor.ChatId && x.MessageId == replyId));
+        string? uploadKey = null;
+        int? sourceId = null;
+        if (albumId != null || file != null)
         {
-            try
+            var received = uploads.Remember(actor, messageId, albumId, file, draftUpdateKey: command == "" ? key : null);
+            uploadKey = received.Key;
+            if (received.Late)
             {
-                using var downloadTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                downloadTimeout.CancelAfter(TimeSpan.FromSeconds(30));
-                await using var stream = await telegram.DownloadAsync(sourceFile, downloadTimeout.Token);
-                input = (await assets.SaveAsync(stream, sourceFile.MimeType, downloadTimeout.Token)).Id;
-                db.Run(s =>
-                {
-                    var index = s.Assets.FindIndex(x => x.Id == input);
-                    s.Assets[index] = s.Assets[index] with { Owner = actor };
-                    return true;
-                });
+                if (command == "" || MarkCallback(key)) await telegram.SendTextAsync(actor.ChatId, messageId, Texts.LateAlbum, ct);
+                return true;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-            { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.InvalidFile, ct); return true; }
-            if (prompt.Length == 0)
+            // A sibling of the album that opened a prompt is part of that upload, not a second answer.
+            if (!explicitImagine && albumId != null && replyPrompt?.UploadKey == uploadKey && prompt.Length == 0) return true;
+            if (command == "")
             {
-                db.Run(s =>
-                {
-                    var draft = new Draft(DatabaseState.ActorKey(actor), input.Value, DateTimeOffset.UtcNow.AddMinutes(options.DraftMinutes));
-                    var index = s.Drafts.FindIndex(x => x.Id == draft.Id);
-                    if (index >= 0) s.Drafts[index] = draft; else s.Drafts.Add(draft);
-                    s.Updates.Add(new(key)); return true;
-                });
-                await Ask(actor, messageId, "edit", null, ct, Texts.DraftSaved(options.DraftMinutes));
+                if (received.First && actor.IsPrivate)
+                    await telegram.SendTextAsync(actor.ChatId, messageId, Texts.DraftSaved(options.DraftMinutes), ct);
                 return true;
             }
         }
-        if (message.TryGetProperty("document", out _) && file == null)
+        else if (HasMedia(message))
         { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.InvalidFile, ct); return true; }
-        var result = await jobs.EnqueueAsync(new(key, actor, messageId, prompt, command == "/imagine",
-            command == "/edit", knownReply && command != "/imagine" ? replyId : null, command == "/imagine" ? null : input), ct);
+        else if (replyPrompt?.UploadKey != null)
+        {
+            uploadKey = replyPrompt.UploadKey;
+            sourceId = replyPrompt.SourceMessageId;
+        }
+        else if (knownReply) sourceId = replyId;
+        else if (replyId != null && replyPrompt == null && HasMedia(reply))
+        {
+            if (GetFile(reply) is not { } repliedFile)
+            { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.InvalidFile, ct); return true; }
+            uploadKey = uploads.ForReply(actor, replyId.Value,
+                reply.TryGetProperty("media_group_id", out var group) ? group.GetString() : null, repliedFile);
+            sourceId = replyId;
+        }
+        if (command != "/imagine") return false;
+        if (prompt.Length == 0)
+        {
+            var hasSource = uploadKey != null || sourceId != null || replyPrompt?.Action == "edit";
+            if (MarkCallback(key)) await Ask(actor, messageId, hasSource ? "edit" : "new", sourceId, ct, uploadKey: uploadKey);
+            return true;
+        }
+        var jobKey = albumId != null ? "imagine:" + uploadKey : key;
+        if (albumId != null && db.Run(s => s.Jobs.Any(x => x.IdempotencyKey == jobKey))) return true;
+        var continueEdit = replyPrompt?.Action == "edit";
+        var boundAsset = uploadKey == null && sourceId == null ? replyPrompt?.InputAssetId : null;
+        var result = await jobs.EnqueueAsync(new(jobKey, actor, messageId, prompt, StartNew: !continueEdit,
+            RequireImage: continueEdit || sourceId != null, ReplyMessageId: sourceId, InputAssetId: boundAsset)
+            { UploadKey = uploadKey, UseDraft = true }, ct);
         if (result.Accepted)
         {
             if (replyPrompt != null) conversation.Complete(replyPrompt); else conversation.ClearPrompts(actor);
@@ -245,14 +275,24 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (s.Updates.Any(x => x.Id == key)) return false;
         s.Updates.Add(new(key)); return true;
     });
-    private async Task Ask(Actor actor, int replyMessageId, string action, int? sourceMessageId, CancellationToken ct, string? customText = null)
+    private async Task Ask(Actor actor, int replyMessageId, string action, int? sourceMessageId, CancellationToken ct, string? uploadKey = null)
     {
-        if (action == "edit" && customText == null && !HasEditableImage(actor, sourceMessageId)) customText = Texts.UploadFirst;
-        var text = customText == null ? Texts.Prompt(action, actor) :
-            customText + (actor.IsPrivate ? "" : "\n\n" + Texts.ReplyHint(actor));
+        Guid? inputAssetId = null;
+        if (action is "new" or "edit" && sourceMessageId == null && uploadKey == null)
+        {
+            var draft = db.Run(s => s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(actor) && x.ExpiresAt > DateTimeOffset.UtcNow));
+            if (draft != null)
+            {
+                action = "edit";
+                uploadKey = draft.UploadKey;
+                if (uploadKey == null) inputAssetId = draft.AssetId;
+            }
+        }
+        var text = action == "edit" && uploadKey == null && inputAssetId == null && !HasEditableImage(actor, sourceMessageId)
+            ? Texts.UploadFirst + (actor.IsPrivate ? "" : "\n\n" + Texts.ReplyHint(actor)) : Texts.Prompt(action, actor);
         var promptId = await telegram.RequestReplyAsync(actor, replyMessageId, text, ct);
         conversation.Start(new($"{actor.ChatId}:{promptId}", actor, promptId, action, sourceMessageId,
-            DateTimeOffset.UtcNow.AddMinutes(options.DraftMinutes)));
+            DateTimeOffset.UtcNow.AddMinutes(options.DraftMinutes)) { UploadKey = uploadKey, InputAssetId = inputAssetId });
     }
     private bool HasEditableImage(Actor actor, int? sourceMessageId) => db.Run(s =>
     {
@@ -263,6 +303,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         else
         {
             var draft = s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(actor) && x.ExpiresAt > now);
+            if (draft?.UploadKey != null) return true;
             var active = s.Active.Find(x => x.Id == DatabaseState.ActorKey(actor));
             var head = s.Sessions.Find(x => x.Id == active?.SessionId && !x.Closed)?.Head;
             image = draft?.AssetId ?? s.Generations.Find(x => x.Id == head)?.ResultAssetId;
@@ -370,4 +411,10 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 document.TryGetProperty("file_size", out var size) ? size.GetInt64() : null);
         return null;
     }
+    private static bool HasMedia(JsonElement message) => message.ValueKind == JsonValueKind.Object &&
+        (message.TryGetProperty("photo", out _) || message.TryGetProperty("document", out _) ||
+         message.TryGetProperty("video", out _) || message.TryGetProperty("animation", out _) ||
+         message.TryGetProperty("audio", out _) || message.TryGetProperty("voice", out _) ||
+         message.TryGetProperty("sticker", out _) || message.TryGetProperty("video_note", out _) ||
+         message.TryGetProperty("live_photo", out _) || message.TryGetProperty("paid_media", out _));
 }

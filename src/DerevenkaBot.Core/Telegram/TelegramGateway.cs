@@ -195,7 +195,7 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         else
         {
             if (panel == BotPanel.Images)
-                rows.Add([Button("✨ Создать картинку", "ai:ui:new", KeyboardButtonStyle.Primary), Button("✏️ Изменить фото", "ai:ui:edit")]);
+                rows.Add([Button("🎨 Создать или изменить картинку", "ai:ui:new", KeyboardButtonStyle.Primary)]);
             if (panel == BotPanel.Identity)
                 rows.Add([new() { Text = "📋 User ID", CopyText = new CopyTextButton { Text = actor.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture) } },
                     new() { Text = "📋 Chat ID", CopyText = new CopyTextButton { Text = actor.ChatId.ToString(System.Globalization.CultureInfo.InvariantCulture) } }]);

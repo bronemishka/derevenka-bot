@@ -21,6 +21,7 @@ public sealed class DatabaseState
     public List<AccessRequest> AccessRequests { get; set; } = [];
     public List<ChatConversation> Chats { get; set; } = [];
     public List<ChatRequest> ChatRequests { get; set; } = [];
+    public List<ImageUpload> Uploads { get; set; } = [];
     public static string ActorKey(Actor actor) => $"{actor.ChatId}:{actor.UserId}";
 }
 public sealed record HandledUpdate(string Id);
@@ -63,13 +64,14 @@ public sealed class ImageDatabase(ImageOptions options)
             INSERT OR IGNORE INTO ImageSchema VALUES(4);
             INSERT OR IGNORE INTO ImageSchema VALUES(5);
             INSERT OR IGNORE INTO ImageSchema VALUES(6);
+            INSERT OR IGNORE INTO ImageSchema VALUES(7);
             CREATE UNIQUE INDEX IF NOT EXISTS IX_ImageAccessRequests_PendingUser ON ImageAccessRequests(json_extract(Payload,'$.Applicant.UserId')) WHERE json_extract(Payload,'$.Status')=0;
             """;
         command.ExecuteNonQuery();
         tx.Commit();
     }
     private static readonly string[] Tables = ["ImageSessions", "ImageActiveSessions", "ImageGenerations", "ImageAssets",
-        "ImageTelegramMessages", "ImageJobs", "ImageUsage", "ImageDrafts", "ImageUpdates", "ImageAccessGrants", "ImagePromptReplies", "ImageAccessRequests", "ImageChats", "ImageChatRequests"];
+        "ImageTelegramMessages", "ImageJobs", "ImageUsage", "ImageDrafts", "ImageUpdates", "ImageAccessGrants", "ImagePromptReplies", "ImageAccessRequests", "ImageChats", "ImageChatRequests", "ImageUploads"];
     public T Run<T>(Func<DatabaseState, T> action)
     {
         using var connection = new SqliteConnection(ConnectionString);
@@ -92,7 +94,7 @@ public sealed class ImageDatabase(ImageOptions options)
             Messages = Read<TelegramMessage>(Tables[4]), Jobs = Read<ImageJob>(Tables[5]),
             Usage = Read<UsageRecord>(Tables[6]), Drafts = Read<Draft>(Tables[7]), Updates = Read<HandledUpdate>(Tables[8]),
             AccessGrants = Read<AccessGrant>(Tables[9]), Prompts = Read<PromptReply>(Tables[10]), AccessRequests = Read<AccessRequest>(Tables[11]),
-            Chats = Read<ChatConversation>(Tables[12]), ChatRequests = Read<ChatRequest>(Tables[13])
+            Chats = Read<ChatConversation>(Tables[12]), ChatRequests = Read<ChatRequest>(Tables[13]), Uploads = Read<ImageUpload>(Tables[14])
         };
         var result = action(state);
         void Write<TItem>(string table, IEnumerable<TItem> items, Func<TItem, string> key)
@@ -117,6 +119,18 @@ public sealed class ImageDatabase(ImageOptions options)
         Write(Tables[11], state.AccessRequests, x => x.Id.ToString());
         Write(Tables[12], state.Chats, x => x.Id);
         Write(Tables[13], state.ChatRequests, x => x.Id);
+        foreach (var upload in state.Uploads.Where(x => x.ExpiresAt <= DateTimeOffset.UtcNow &&
+                     !state.Generations.Any(g => g.UploadKey == x.Id && state.Jobs.Any(j => j.GenerationId == g.Id &&
+                         j.Status is JobStatus.Queued or JobStatus.Generating))).ToList())
+        {
+            using var delete = connection.CreateCommand();
+            delete.Transaction = tx;
+            delete.CommandText = "DELETE FROM ImageUploads WHERE Id=$id";
+            delete.Parameters.AddWithValue("$id", upload.Id);
+            delete.ExecuteNonQuery();
+            state.Uploads.Remove(upload);
+        }
+        Write(Tables[14], state.Uploads, x => x.Id);
         tx.Commit();
         return result;
     }
