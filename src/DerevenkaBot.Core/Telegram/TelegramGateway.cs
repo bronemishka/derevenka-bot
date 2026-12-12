@@ -99,7 +99,7 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         }
         catch (ApiRequestException ex) when (ex.ErrorCode is 400 or 404)
         {
-            return await SendTextAsync(actor.ChatId, messageId, Texts.Escape(markdown), ct);
+            return await SendTextAsync(actor.ChatId, messageId, ChatCitationLinks.ToTelegramHtml(markdown), ct);
         }
     }
 

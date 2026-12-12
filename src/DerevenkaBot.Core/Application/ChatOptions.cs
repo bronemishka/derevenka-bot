@@ -3,6 +3,7 @@ namespace DerevenkaBot.Core.Application;
 public sealed class ChatOptions
 {
     public bool Enabled { get; set; } = true;
+    public bool WebSearchEnabled { get; set; } = true;
     public string Model { get; set; } = "gpt-6.1-terra";
     public int HistoryTurns { get; set; } = 12;
     public int MaxInputCharacters { get; set; } = 8000;

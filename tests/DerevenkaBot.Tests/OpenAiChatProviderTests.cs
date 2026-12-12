@@ -58,6 +58,8 @@ public sealed class OpenAiChatProviderTests
             Assert.Equal("test-text-model", root.GetProperty("model").GetString());
             Assert.False(root.GetProperty("store").GetBoolean());
             Assert.True(root.GetProperty("stream").GetBoolean());
+            Assert.Equal("web_search", Assert.Single(root.GetProperty("tools").EnumerateArray()).GetProperty("type").GetString());
+            Assert.False(root.TryGetProperty("tool_choice", out _)); // Responses chooses tools automatically.
             Assert.Equal(4096, root.GetProperty("max_output_tokens").GetInt32());
             var input = root.GetProperty("input").EnumerateArray().ToArray();
             Assert.Equal(new[] { "user", "assistant", "user" }, input.Select(x => x.GetProperty("role").GetString()));
@@ -70,6 +72,91 @@ public sealed class OpenAiChatProviderTests
         var provider = new OpenAiChatProvider(http, new() { ApiKey = "fake-key" }, new() { Model = "test-text-model" });
         var answer = await provider.ReplyAsync([new("user", "привет"), new("assistant", "здравствуй"), new("user", "мой вопрос")], default);
         Assert.Equal("Первая часть\n\nВторая часть", answer);
+    }
+
+    [Fact]
+    public async Task DisabledWebSearchOffersNoToolsAndExplainsTheLimitationToTheModel()
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Empty(body.RootElement.GetProperty("tools").EnumerateArray());
+            Assert.Contains("Веб-поиск отключён", body.RootElement.GetProperty("instructions").GetString());
+            return Response("""{"output":[{"type":"message","content":[{"type":"output_text","text":"Ответ."}]}]}""");
+        })) { BaseAddress = new("https://api.openai.com/v1/") };
+        var provider = new OpenAiChatProvider(http, new(), new() { WebSearchEnabled = false });
+        Assert.Equal("Ответ.", await provider.ReplyAsync([new("user", "вопрос")], default));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SearchReturnsInlineCitationsAtTheRightTextAcrossJsonAndSse(bool streaming)
+    {
+        const string marker = "\uE200cite\uE202turn0search0\uE201";
+        const string prefix = "🌍 Первый факт ";
+        var start = prefix.EnumerateRunes().Count();
+        var end = start + marker.Length;
+        var notes = new[]
+        {
+            new { type = "url_citation", start_index = start, end_index = end, url = "https://first.example/item", title = "Первый" },
+            new { type = "url_citation", start_index = start, end_index = end, url = "https://first.example/item", title = "Дубль" },
+            new { type = "url_citation", start_index = start, end_index = end, url = "https://second.example/a(b)?x=1&y=2", title = "Второй" },
+            new { type = "url_citation", start_index = 0, end_index = 3, url = "javascript:alert(1)", title = "Чужая разметка" }
+        };
+        var output = new object[] {
+            new { type = "message", phase = "commentary", content = new[] { new { type = "output_text", text = "Сейчас посмотрю." } } },
+            new { type = "web_search_call", status = "completed" },
+            new { type = "message", content = new[] { new { type = "output_text", text = prefix + marker + ". Второй факт.", annotations = notes } } }
+        };
+        var payload = JsonSerializer.Serialize(new { output });
+        var sse = "data: {\"type\":\"response.web_search_call.searching\"}\n\n" +
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Черновик без ссылок\"}\n\n" +
+            "data: " + JsonSerializer.Serialize(new { type = "response.completed", response = new { output } }) + "\n\n";
+        using var http = new HttpClient(new Stub(_ => Task.FromResult(streaming
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, System.Text.Encoding.UTF8, "text/event-stream") }
+            : Response(payload)))) { BaseAddress = new("https://api.openai.com/v1/") };
+        var snapshots = new List<string>();
+        var answer = await new OpenAiChatProvider(http, new(), new()).ReplyStreamingAsync([new("user", "проверь")], snapshots.Add, default);
+        Assert.Equal(prefix + "[first.example](<https://first.example/item>) [second.example](<https://second.example/a(b)?x=1&y=2>). Второй факт.", answer);
+        if (streaming) Assert.Equal(new[] { "🔎 Ищу в интернете…", answer }, snapshots);
+        else Assert.Equal(answer, Assert.Single(snapshots));
+    }
+
+    [Fact]
+    public async Task StreamOnlyAnnotationsPreserveClaimTextAndMissingOffsetsKeepSourcesOnTheirOwnPart()
+    {
+        const string data = """
+            data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"🌙 Факт. Ещё текст."}
+
+            data: {"type":"response.output_text.annotation.added","output_index":1,"content_index":0,"annotation":{"type":"url_citation","start_index":2,"end_index":6,"url":"https://one.example/"}}
+
+            data: {"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"🌙 Факт. Ещё текст."}}
+
+            data: {"type":"response.content_part.done","output_index":1,"content_index":1,"part":{"type":"output_text","text":"Продолжение.","annotations":[{"type":"url_citation","url":"https://two.example/"}]}}
+
+            data: {"type":"response.completed"}
+
+            """;
+        using var http = new HttpClient(new Stub(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent(data, System.Text.Encoding.UTF8, "text/event-stream") }))) { BaseAddress = new("https://api.openai.com/v1/") };
+        var answer = await new OpenAiChatProvider(http, new(), new()).ReplyAsync([new("user", "проверь")], default);
+        Assert.Equal("🌙 Факт [one.example](<https://one.example/>). Ещё текст.\n\nПродолжение. [two.example](<https://two.example/>)", answer);
+    }
+
+    [Fact]
+    public async Task UnsupportedSearchReportsTheCauseWithoutSecondModelCall()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new Stub(_ =>
+        {
+            calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(
+                """{"error":{"message":"Unsupported tool web_search for this model","param":"tools"}}""") });
+        })) { BaseAddress = new("https://api.openai.com/v1/") };
+        var error = await Assert.ThrowsAsync<ProviderException>(() => new OpenAiChatProvider(http, new(), new()).ReplyAsync([new("user", "вопрос")], default));
+        Assert.Equal("chat_web_search_unavailable", error.Code);
+        Assert.Equal(1, calls);
     }
 
     [Theory]

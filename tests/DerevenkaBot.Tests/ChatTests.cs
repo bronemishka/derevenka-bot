@@ -231,6 +231,19 @@ public sealed class ChatTests : IDisposable
         Assert.StartsWith("&lt;b&gt;&amp;", telegram.Sent[0].Text);
         Assert.All(telegram.Sent, x => Assert.True(chats.IsReply(User, x.Id)));
     }
+    [Fact]
+    public async Task WebCitationOnChunkBoundarySurvivesDeliveryRetryAsOneClickableLink()
+    {
+        provider.Answer = new string('a', 3495) + " [docs.example](<https://docs.example/page?x=1&y=2>)";
+        telegram.FailSend = true;
+        await Assert.ThrowsAsync<IOException>(() => chats.ReplyAsync(User, 1, "проверь", "cited", default));
+        telegram.FailSend = false;
+        await Service(new ImageDatabase(images)).ReplyAsync(User, 1, "проверь", "cited", default);
+        Assert.Single(provider.Calls);
+        Assert.Equal(2, telegram.Sent.Count);
+        Assert.Equal("<a href=\"https://docs.example/page?x=1&amp;y=2\">docs.example</a>", telegram.Sent[1].Text);
+        Assert.Equal(provider.Answer, db.Run(s => s.Chats.Single().Turns.Single().Answer));
+    }
 
     [Fact]
     public async Task DisabledOrUnauthorizedChatDoesNotCallProvider()

@@ -10,6 +10,26 @@ namespace DerevenkaBot.Tests;
 public sealed class TelegramAiDraftTests
 {
     [Fact]
+    public async Task WebSourcesAreClickableInRichMessagesAndInTheSendMessageFallback()
+    {
+        const string text = "🌐 Факт [docs.example](<https://docs.example/page?x=1&y=2>)";
+        const string link = "<a href=\"https://docs.example/page?x=1&amp;y=2\">docs.example</a>";
+        var calls = 0;
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            if (++calls == 1)
+            {
+                Assert.Contains(link, body.RootElement.GetProperty("rich_message").GetProperty("html").GetString());
+                return new(HttpStatusCode.NotFound) { Content = new StringContent("""{"ok":false,"error_code":404,"description":"unsupported"}""") };
+            }
+            Assert.Contains(link, body.RootElement.GetProperty("text").GetString());
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"ok":true,"result":{"message_id":88,"date":0,"chat":{"id":1,"type":"private"}}}""") };
+        }));
+        Assert.Equal(88, await Gateway(http).SendChatAnswerAsync(new(1, 1, true), 10, text, default));
+        Assert.Equal(2, calls);
+    }
+    [Fact]
     public async Task ChatDraftAndFinalReplyRenderMarkdownAndEscapeRawHtml()
     {
         const string markdown = "## Ответ\n\nТекст **жирный** и *курсив* <b>&\nПродолжение\n\n- `код`\n- [ссылка](https://example.com)\n\n```cs\nList<int> items = [];\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";

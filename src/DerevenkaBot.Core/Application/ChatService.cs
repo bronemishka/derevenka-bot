@@ -101,7 +101,8 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                     ex is OperationCanceledException && !ct.IsCancellationRequested)
                 {
                     logger.LogWarning("Chat provider failed: {Type}", ex.GetType().Name);
-                    turn.Answer = Texts.ChatFailure; turn.Failed = true;
+                    turn.Answer = ex is ProviderException { Code: "chat_web_search_unavailable" } ? Texts.ChatSearchUnavailable : Texts.ChatFailure;
+                    turn.Failed = true;
                 }
                 finally
                 {
@@ -164,12 +165,22 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
     {
         var chunk = new StringBuilder();
         var escapedLength = 0;
-        foreach (var rune in answer.EnumerateRunes())
+        foreach (var (segment, href) in ChatCitationLinks.Segments(answer))
         {
-            var text = rune.ToString();
-            var length = Texts.Escape(text).Length;
-            if (escapedLength + length > 3500) { yield return chunk.ToString(); chunk.Clear(); escapedLength = 0; }
-            chunk.Append(text); escapedLength += length;
+            if (href != null)
+            {
+                var cost = Math.Min(3500, Texts.Escape(segment).Length);
+                if (escapedLength + cost > 3500) { yield return chunk.ToString(); chunk.Clear(); escapedLength = 0; }
+                chunk.Append(segment); escapedLength += cost;
+                continue;
+            }
+            foreach (var rune in segment.EnumerateRunes())
+            {
+                var text = rune.ToString();
+                var length = Texts.Escape(text).Length;
+                if (escapedLength + length > 3500) { yield return chunk.ToString(); chunk.Clear(); escapedLength = 0; }
+                chunk.Append(text); escapedLength += length;
+            }
         }
         if (chunk.Length > 0) yield return chunk.ToString();
     }

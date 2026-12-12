@@ -10,6 +10,7 @@ public static class Texts
     public const string ChatDisabled = "💬 Чат сейчас недоступен. Попробуй позже.";
     public const string ChatTextOnly = "💬 Напиши вопрос текстом после /chat или ответь на моё сообщение.";
     public const string ChatFailure = "Не получилось ответить. Попробуй ещё раз: /chat и твой вопрос.";
+    public const string ChatSearchUnavailable = "Сервис отклонил веб-поиск. Владелец бота может проверить доступ модели к поиску или отключить Chat.WebSearchEnabled.";
     public const string ChatInterrupted = "Не удалось закончить ответ. Отправь вопрос ещё раз через /chat.";
     public static string Escape(string? text) => WebUtility.HtmlEncode(text ?? "");
     public static string Plain(string html) => WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", ""));
@@ -84,7 +85,7 @@ public static class Texts
         <h2>🏠 Главное меню · #деревенька</h2>
         <p><b>💬 Чат</b> — задай вопрос и продолжай разговор через «Ответить».<br><b>🎨 Картинки</b> — напиши /imagine с описанием. Приложи фото или альбом, чтобы ИИ использовал их как исходники.</p>
         <details><summary>Примеры команд</summary>
-        <p><code>/chat Почему Луну видно днём?</code><br><code>/imagine Панорама деревни на рассвете</code><br>В подписи к фото или в ответ на картинку — <code>/imagine Добавь утренний туман</code>.</p>
+        <p><code>/chat Когда следующее лунное затмение? Проверь дату и дай ссылку на источник.</code><br><code>/imagine Панорама деревни на рассвете</code><br>В подписи к фото или в ответ на картинку — <code>/imagine Добавь утренний туман</code>.</p>
         <p>/cancel отменяет текущий ввод. /reset очищает разговор и начинает новую сессию картинок.</p>
         </details>
         <footer>/usage — статистика · /ai_id — твой ID</footer>
@@ -133,7 +134,7 @@ public static class Texts
     }
     public static string Prompt(string action, Actor actor) => (action switch
     {
-        "chat" => "💬 <b>Напиши вопрос</b>\nМожно что-то спросить или просто поговорить. Дальше отвечай на мои сообщения.",
+        "chat" => "💬 <b>О чём поговорим?</b>\nНапример, спроси «Когда следующее лунное затмение?» и попроси ссылку на источник.",
         "new" => "✨ <b>Что нарисовать?</b>\nОпиши сюжет, например «вертикальная открытка с маяком». Можешь приложить фото или альбом и написать в подписи, что изменить.",
         "allow" => "🤝 <b>Кому дать доступ?</b>\nПерешли сообщение человека или напиши его ID. Узнать свой ID можно через /ai_id.",
         "revoke" => "🔐 <b>У кого убрать доступ?</b>\nПерешли сообщение человека или напиши его ID.",

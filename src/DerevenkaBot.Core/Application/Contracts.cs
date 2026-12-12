@@ -47,7 +47,7 @@ public interface ITelegramGateway
     Task ShowTypingAsync(long chatId, CancellationToken ct) => Task.CompletedTask;
     Task ShowChatProgressAsync(Actor actor, Guid draftId, CancellationToken ct, string? text = null) => ShowTypingAsync(actor.ChatId, ct);
     Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct) =>
-        SendTextAsync(actor.ChatId, messageId, Texts.Escape(markdown), ct);
+        SendTextAsync(actor.ChatId, messageId, ChatCitationLinks.ToTelegramHtml(markdown), ct);
     async Task<GenerationProgressMode> ShowGenerationProgressAsync(ImageJob job, CancellationToken ct)
     { await ShowGeneratingAsync(job.Actor.ChatId, ct); return GenerationProgressMode.StatusMessage; }
     Task DeleteStatusAsync(long chatId, int messageId, CancellationToken ct) => Task.CompletedTask;
