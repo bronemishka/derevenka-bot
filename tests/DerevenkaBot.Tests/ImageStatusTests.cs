@@ -90,7 +90,7 @@ public sealed class ImageStatusTests : IDisposable
     [Fact]
     public async Task LateAcknowledgementShowsThePersistedModerationNotice()
     {
-        var notice = Texts.ImageBlocked("moderation_blocked_output");
+        var notice = Texts.AlternativeQueued("Маяк на берегу.");
         db.Run(s => { s.Jobs[0].Status = JobStatus.Failed; s.Jobs[0].ModerationNotice = notice; return true; });
         await Status().AcknowledgeAsync(job.Id, 10, default);
         await Status().NotifyAsync(job.Id, notice, default);

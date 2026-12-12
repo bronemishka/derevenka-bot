@@ -10,6 +10,7 @@ public sealed class ImageOptionsTests
     {
         var options = new ImageOptions();
         Assert.Equal("low", options.Moderation);
+        Assert.True(options.GenerateSafeAlternative);
         options.Moderation = "auto";
         options.Validate();
         options.Moderation = "off";

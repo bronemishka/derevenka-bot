@@ -36,6 +36,8 @@ public sealed class TelegramGatewayTests
             Assert.EndsWith(document ? "/sendDocument" : "/sendPhoto", request.RequestUri!.AbsolutePath);
             var body = await request.Content!.ReadAsStringAsync();
             Assert.Contains($"{width} × {height}", body);
+            if (document) Assert.Contains("Лес &amp; свет", body);
+            else Assert.DoesNotContain("Смягчённый вариант", body);
             Assert.Contains("ai:ui:new", body);
             Assert.Contains("ai:c:" + node.ToString("N"), body);
             if (document) Assert.DoesNotContain("ai:o:", body);
@@ -44,7 +46,7 @@ public sealed class TelegramGatewayTests
             return Success();
         }));
         var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
-        await gateway.PublishAsync(new() { GenerationId = node, Actor = new(1, 1, true) },
+        await gateway.PublishAsync(new() { GenerationId = node, Actor = new(1, 1, true), AlternativePrompt = document ? "Лес & свет" : null },
             new(Guid.NewGuid(), "image/png", size, "hash", width, height, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1)),
             new MemoryStream([1, 2, 3]), default);
     }

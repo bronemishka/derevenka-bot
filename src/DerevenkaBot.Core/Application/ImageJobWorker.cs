@@ -111,7 +111,7 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
             var safety = Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(options.SafetySalt),
                 Encoding.UTF8.GetBytes(job.Actor.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture))));
             var request = new ImageProviderRequest(generation.Model, generation.Prompt, inputs, generation.Quality,
-                generation.Size, options.Complexity, safety, job.Id);
+                generation.Size, options.Complexity, safety, job.Id) { IsModerationAlternative = job.AlternativePrompt != null };
             if (!new ImageAccessService(db, options).IsAllowed(job.Actor)) throw new ProviderException("access_revoked");
             providerStarted = true;
             var result = await GenerateWithActivity(request, job, ct);
@@ -161,7 +161,7 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
                     s.Usage.Single(x => x.Id == job.Id).Released = true;
                 if (current.Status == JobStatus.Failed && ImageModeration.IsBlocked(current.ErrorCode))
                 {
-                    failureText = Texts.ImageBlocked(current.ErrorCode);
+                    failureText = new ImageJobService(db, options).HandleModerationBlock(s, current);
                     current.ModerationNotice = failureText;
                 }
                 return true;

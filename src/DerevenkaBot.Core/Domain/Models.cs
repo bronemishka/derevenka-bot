@@ -7,6 +7,7 @@ public sealed record ImageCommand(string Key, Actor Actor, int MessageId, string
 {
     public string? UploadKey { get; init; }
     public bool UseDraft { get; init; }
+    internal ImageGeneration? AlternativeTo { get; init; }
 }
 public sealed record EnqueueResult(bool Accepted, string Text, Guid? JobId = null);
 public enum JobStatus { Queued, Generating, Ready, Publishing, Completed, Failed, Cancelled, Unknown }
@@ -61,6 +62,7 @@ public sealed class ImageJob
     public DateTimeOffset LeaseUntil { get; set; }
     public string? LeaseOwner { get; set; }
     public string? ErrorCode { get; set; }
+    public string? AlternativePrompt { get; init; }
     public string? ModerationNotice { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -126,7 +128,10 @@ public sealed class AccessRequest
 public sealed record AccessRequestResult(AccessRequest? Request, string Text, bool Changed = false);
 public sealed record ProviderAsset(byte[] Bytes, string ContentType);
 public sealed record ImageProviderRequest(string Model, string Prompt, IReadOnlyList<ProviderAsset> InputAssets,
-    string Quality, string Size, string? Complexity, string SafetyIdentifier, Guid CorrelationId);
+    string Quality, string Size, string? Complexity, string SafetyIdentifier, Guid CorrelationId)
+{
+    public bool IsModerationAlternative { get; init; }
+}
 public sealed record ImageProviderResult(byte[] Bytes, string ContentType, string Model,
     string? RequestId = null, string? UsageJson = null, decimal? ActualUsd = null);
 public sealed class ProviderException(string code, bool retryable = false, bool uncertain = false) : Exception(code)

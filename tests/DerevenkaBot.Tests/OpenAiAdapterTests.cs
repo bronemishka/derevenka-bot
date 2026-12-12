@@ -69,7 +69,7 @@ public sealed class OpenAiAdapterTests
         Assert.DoesNotContain("secret", error.Message);
     }
     [Fact]
-    public async Task ConfiguredStandardModerationUsesAuto()
+    public async Task ConfiguredStandardModerationAndSafeAlternativesUseAuto()
     {
         using var http = Client(async request =>
         {
@@ -78,6 +78,7 @@ public sealed class OpenAiAdapterTests
             return new(HttpStatusCode.OK) { Content = new StringContent("""{"data":[{"b64_json":"AQID"}]}""") };
         });
         await new OpenAiImageProvider(http, new() { Moderation = "auto" }).GenerateAsync(Request(), default);
+        await new OpenAiImageProvider(http, new()).GenerateAsync(Request() with { IsModerationAlternative = true }, default);
     }
 
     [Theory]

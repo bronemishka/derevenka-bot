@@ -42,9 +42,9 @@ public static class Texts
     public const string ImagineInstead = "Для картинок теперь одна команда — <code>/imagine</code>. Напиши, например, <code>/imagine добавь снег</code> в подписи к фото или в ответ на него.";
     public static string TooManyImages(int max) => $"В одном запросе можно использовать до {max} изображений. Отправь выбранные вместе с /imagine. Чтобы собрать их по одному заново, сначала отправь /cancel.";
     public const string Failure = "😕 <b>Не получилось создать картинку</b>\nСервису не удалось выполнить запрос. Статистика доступна через /usage.";
-    public static string ImageBlocked(string? code)
+    public static string ImageBlocked(string? code, bool alternative)
     {
-        var reason = code switch
+        var reason = alternative ? "Сервис отклонил и новый сюжет." : code switch
         {
             ImageModeration.InputBlocked => "Сервис отклонил описание или вложение при проверке.",
             ImageModeration.OutputBlocked => "Сервис отклонил уже созданное изображение при проверке.",
@@ -52,6 +52,8 @@ public static class Texts
         };
         return reason + "\nМожно прислать другой сюжет через /imagine или приложить другое фото.";
     }
+    public static string AlternativeQueued(string prompt) =>
+        "Первый вариант отклонён модерацией. Нарисую отдельную иллюстрацию с нуля.\n\n" + Escape(prompt);
     public const string Unknown = "📡 <b>Сервис не вернул ответ</b>\nЗапрос мог выполниться, поэтому автоматически повторять его не буду. Учёт расходов доступен через /usage.";
     public const string Ready = "✨ <b>Картинка готова</b>";
     public const string Delivered = "✅ <b>Картинка отправлена</b>\nОна в сообщении ниже.";

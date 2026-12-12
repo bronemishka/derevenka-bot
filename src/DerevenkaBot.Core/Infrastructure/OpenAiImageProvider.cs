@@ -19,7 +19,7 @@ public sealed class OpenAiImageProvider(HttpClient http, ImageOptions options) :
         var fields = new Dictionary<string, object>
         { ["model"] = r.Model, ["prompt"] = r.Prompt, ["quality"] = r.Quality, ["size"] = r.Size,
             ["n"] = 1, ["output_format"] = "png", ["safety_identifier"] = r.SafetyIdentifier,
-            ["moderation"] = options.Moderation };
+            ["moderation"] = r.IsModerationAlternative ? "auto" : options.Moderation };
         if (r.Complexity != null) fields["complexity"] = r.Complexity;
         if (edit)
         {

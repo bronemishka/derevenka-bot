@@ -11,6 +11,22 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         ct.ThrowIfCancellationRequested();
         return Task.FromResult(db.Run(s => Enqueue(s, command)));
     }
+    internal string HandleModerationBlock(DatabaseState state, ImageJob blocked)
+    {
+        var notice = Texts.ImageBlocked(blocked.ErrorCode, blocked.AlternativePrompt != null);
+        if (!options.GenerateSafeAlternative || blocked.AlternativePrompt != null) return notice;
+        var original = state.Generations.Single(g => g.Id == blocked.GenerationId);
+        var session = state.Sessions.Single(s => s.Id == original.SessionId);
+        if (session.Closed || session.Version != blocked.SessionVersion ||
+            !state.Active.Any(a => a.Id == DatabaseState.ActorKey(blocked.Actor) && a.SessionId == session.Id))
+            return notice;
+        var alternative = ImageModeration.Alternative(original.Prompt);
+        if (alternative == null) return notice;
+        var result = Enqueue(state, new($"alternative:{blocked.Id:N}", blocked.Actor, blocked.MessageId, alternative, StartNew: true)
+            { AlternativeTo = original });
+        return result.Accepted ? Texts.AlternativeQueued(alternative) : notice + "\n\n" + result.Text;
+    }
+
     private EnqueueResult Enqueue(DatabaseState s, ImageCommand c)
     {
         if (!access.IsAllowed(s, c.Actor)) return new(false, Texts.Denied);
@@ -37,7 +53,8 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         if (input != null && !s.Assets.Any(x => x.Id == input && x.Owner == c.Actor))
             return new(false, Texts.Unavailable);
         if (input == null && source != null) input = source.ResultAssetId;
-        var draft = s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(c.Actor) && x.ExpiresAt > now);
+        var draft = c.AlternativeTo == null
+            ? s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(c.Actor) && x.ExpiresAt > now) : null;
         var uploadKey = c.UploadKey;
         if (input == null && source == null && uploadKey == null && (c.UseDraft || !c.StartNew) && draft != null)
         {
@@ -75,7 +92,7 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
                 ? new DateTime(localNow.Year, localNow.Month, 1).AddMonths(1) : localNow.Date.AddDays(1);
             return new(false, $"Лимит исчерпан. Следующий сброс: {next:dd.MM HH:mm} ({options.CounterTimeZone}). /usage — расходы.");
         }
-        if (!continueActiveSession || session == null)
+        if (session == null || !continueActiveSession && c.AlternativeTo == null)
         {
             session = new ImageSession { Owner = c.Actor };
             s.Sessions.Add(session);
@@ -84,12 +101,14 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         }
         var generation = new ImageGeneration
         {
-            SessionId = session.Id, ParentGenerationId = parent, SourceGenerationId = source?.Id,
+            SessionId = session.Id, ParentGenerationId = c.AlternativeTo?.Id ?? parent, SourceGenerationId = source?.Id,
             Prompt = c.Prompt, InputAssets = input is { } id ? [id] : [], UploadKey = uploadKey,
-            Model = options.DefaultModel, Quality = options.DefaultQuality, Size = options.DefaultSize
+            Model = c.AlternativeTo?.Model ?? options.DefaultModel, Quality = c.AlternativeTo?.Quality ?? options.DefaultQuality,
+            Size = c.AlternativeTo?.Size ?? options.DefaultSize
         };
         var job = new ImageJob { IdempotencyKey = c.Key, GenerationId = generation.Id, Actor = c.Actor,
-            MessageId = c.MessageId, SessionVersion = session.Version, NextAttemptAt = upload?.ReadyAt ?? now };
+            MessageId = c.MessageId, SessionVersion = session.Version, NextAttemptAt = upload?.ReadyAt ?? now,
+            AlternativePrompt = c.AlternativeTo != null ? c.Prompt : null };
         s.Generations.Add(generation); s.Jobs.Add(job);
         s.Usage.Add(new UsageRecord { Id = job.Id, UserId = c.Actor.UserId, ReservedUsd = options.ReservationUsd, PricingVersion = options.PricingVersion });
         if (draft != null) s.Drafts[s.Drafts.IndexOf(draft)] = draft with { ExpiresAt = now };

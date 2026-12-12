@@ -295,24 +295,79 @@ public sealed class ImageModuleTests : IDisposable
         Assert.Equal(status, db.Run(s => s.Jobs.Single().Status));
         Assert.Equal(released, db.Run(s => s.Usage.Single().Released));
     }
-    [Theory]
-    [InlineData("moderation_blocked_input", true)]
-    [InlineData("moderation_blocked_output", false)]
-    [InlineData("moderation_blocked", false)]
-    public async Task OnlyAConfirmedInputBlockReleasesReservedUsage(string code, bool released)
+    [Fact]
+    public async Task BlockedEditQueuesOneNewDrawingAndPreservesTheNextPhotoDraftAcrossRestart()
     {
+        await PreparePhotos();
+        options.LimitsEnabled = true;
+        options.DailyJobsPerUser = 1;
+        options.DefaultSize = "1536x1024";
+        const string original = "Мрачный лес, акварель, МаркерИсходника";
+        var command = Media(Alice, 3700, "source", "/imagine " + original);
+        await Handler().HandleAsync(command, default);
+        await Handler().HandleAsync(Media(Alice, 3701, "next-photo"), default);
+        var nextDraft = db.Run(s => s.Drafts.Single(d => d.ExpiresAt > DateTimeOffset.UtcNow));
+        options.DefaultSize = "auto";
+        var rejected = new ErrorProvider(false, false) { Code = "moderation_blocked_input" };
+        Assert.True(await Worker(rejected).ProcessOneAsync(default));
+        var attempted = Assert.Single(rejected.Requests);
+        Assert.Equal(original, attempted.Prompt); Assert.Single(attempted.InputAssets);
+        Assert.False(attempted.IsModerationAlternative);
+        var parent = db.Run(s => s.Jobs.Single(j => j.AlternativePrompt == null));
+        var child = db.Run(s => s.Jobs.Single(j => j.AlternativePrompt != null));
+        Assert.Equal(JobStatus.Failed, parent.Status); Assert.Equal(JobStatus.Queued, child.Status);
+        Assert.Equal(Texts.AlternativeQueued(child.AlternativePrompt!), parent.ModerationNotice);
+        Assert.Contains(telegram.StatusEdits, edit => edit.Text == parent.ModerationNotice);
+        Assert.Equal(nextDraft, db.Run(s => s.Drafts.Single(d => d.Id == nextDraft.Id)));
+        Assert.True(db.Run(s => s.Usage.Single(u => u.Id == parent.Id).Released));
+        Assert.False(db.Run(s => s.Usage.Single(u => u.Id == child.Id).Released));
+
+        var recording = new RecordingProvider(provider);
+        var reopened = new ImageDatabase(options);
+        var worker = new ImageJobWorker(reopened, options, recording, assets, telegram, NullLogger<ImageJobWorker>.Instance);
+        await Handler().HandleAsync(command, default);
+        Assert.True(await worker.ProcessOneAsync(default)); Assert.True(await worker.ProcessOneAsync(default));
+        Assert.False(await worker.ProcessOneAsync(default));
+        var alternative = Assert.Single(recording.Drawings);
+        Assert.True(alternative.IsModerationAlternative);
+        Assert.Equal(attempted.SafetyIdentifier, alternative.SafetyIdentifier);
+        Assert.Equal("1536x1024", alternative.Size);
+        Assert.Equal(child.AlternativePrompt, alternative.Prompt);
+        Assert.Contains("лесная тропа", alternative.Prompt); Assert.Contains("акварель", alternative.Prompt);
+        Assert.DoesNotContain("МаркерИсходника", alternative.Prompt);
+        Assert.Empty(alternative.InputAssets); Assert.Empty(recording.Edits);
+        Assert.Equal("source", Assert.Single(telegram.Downloaded)); Assert.Single(telegram.Published);
+        Assert.Equal(child.GenerationId, reopened.Run(s => s.Sessions.Single().Head));
+    }
+
+    [Theory]
+    [InlineData("moderation_blocked_input", true, 2)]
+    [InlineData("moderation_blocked_output", false, 1)]
+    [InlineData("moderation_blocked", false, 1)]
+    public async Task AlternativeRespectsTheBudgetAndStopsAfterItsOwnRefusal(string code, bool released, int count)
+    {
+        options.LimitsEnabled = true;
+        options.DailyJobsPerUser = 1;
         await Enqueue("budget");
         var rejected = new ErrorProvider(false, false) { Code = code };
         var worker = Worker(rejected);
         Assert.True(await worker.ProcessOneAsync(default));
-        var original = db.Run(s => s.Jobs.Single());
+        var original = db.Run(s => s.Jobs.Single(j => j.AlternativePrompt == null));
         Assert.Equal(released, db.Run(s => s.Usage.Single(u => u.Id == original.Id).Released));
+        if (count == 2)
+        {
+            Assert.True(await worker.ProcessOneAsync(default));
+            Assert.Contains("и новый сюжет", db.Run(s => s.Jobs.Single(j => j.AlternativePrompt != null).ModerationNotice));
+        }
+        else Assert.Contains("Лимит", original.ModerationNotice);
+        Assert.False(await worker.ProcessOneAsync(default));
+        Assert.Equal(count, rejected.Requests.Count); Assert.Equal(count, db.Run(s => s.Jobs.Count));
     }
 
     [Theory]
     [InlineData(true, false, JobStatus.Queued)]
     [InlineData(false, true, JobStatus.Unknown)]
-    public async Task IndeterminateOrRetryableProviderFailuresDoNotConfirmAModerationBlock(bool retryable, bool uncertain, JobStatus expected)
+    public async Task IndeterminateOrRetryableProviderFailuresCannotStartAnAlternative(bool retryable, bool uncertain, JobStatus expected)
     {
         await Enqueue("undetermined");
         var rejected = new ErrorProvider(retryable, uncertain) { Code = "moderation_blocked" };
@@ -320,6 +375,22 @@ public sealed class ImageModuleTests : IDisposable
         var only = db.Run(s => s.Jobs.Single());
         Assert.Equal(expected, only.Status); Assert.Null(only.ModerationNotice);
         Assert.False(db.Run(s => s.Usage.Single().Released));
+    }
+
+    [Theory]
+    [InlineData("Маяк на берегу", false, false)]
+    [InlineData("Повтори композицию", true, false)]
+    [InlineData("Маяк на берегу", true, true)]
+    public async Task DisabledUnrelatedOrResetRequestsStopAtTheOriginalRefusal(string prompt, bool enabled, bool reset)
+    {
+        options.GenerateSafeAlternative = enabled;
+        await jobs.EnqueueAsync(new("original", Alice, 42, prompt, StartNew: true), default);
+        var rejected = new ErrorProvider(false, false) { Code = "moderation_blocked_output",
+            BeforeFailure = () => { if (reset) jobs.Reset(Alice, "reset"); } };
+        var worker = Worker(rejected);
+        Assert.True(await worker.ProcessOneAsync(default)); Assert.False(await worker.ProcessOneAsync(default));
+        Assert.Single(rejected.Requests);
+        Assert.Contains("созданное изображение", db.Run(s => s.Jobs.Single().ModerationNotice));
     }
 
     private ImageUpdateHandler Handler() => new(options, new() { Username = "TestBot" }, db, jobs, assets, telegram);
@@ -970,7 +1041,14 @@ public sealed class ImageModuleTests : IDisposable
     private sealed class ErrorProvider(bool retry, bool unknown) : IImageGenerationProvider
     {
         public string Code { get; init; } = "test";
-        public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct) => throw new ProviderException(Code, retry, unknown);
+        public List<ImageProviderRequest> Requests { get; } = [];
+        public Action? BeforeFailure { get; init; }
+        public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct)
+        {
+            Requests.Add(request);
+            BeforeFailure?.Invoke();
+            throw new ProviderException(Code, retry, unknown);
+        }
         public Task<ImageProviderResult> EditAsync(ImageProviderRequest request, CancellationToken ct) => GenerateAsync(request, ct);
     }
     private sealed class FakeTelegram : ITelegramGateway

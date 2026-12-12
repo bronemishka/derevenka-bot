@@ -250,6 +250,8 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         if (!document) actions.Add([Button("📎 Скачать PNG", "ai:o:" + generationId)]);
         var markup = new InlineKeyboardMarkup(actions);
         var caption = $"{Texts.Ready}\nОригинал PNG · {asset.Width} × {asset.Height} пикс.";
+        if (job.AlternativePrompt is { } alternative)
+            caption += "\n\n<b>Смягчённый вариант</b>\n" + Texts.Escape(alternative);
         var file = TelegramInputFile.FromStream(stream, "image.png");
         var message = document
             ? await client.SendDocument(job.Actor.ChatId, file, caption: caption, parseMode: ParseMode.Html, replyParameters: Reply(job.MessageId), replyMarkup: markup, cancellationToken: ct)

@@ -10,6 +10,7 @@ public sealed class ImageOptions
     public string DefaultQuality { get; set; } = "medium";
     public string DefaultSize { get; set; } = "auto";
     public string Moderation { get; set; } = "low";
+    public bool GenerateSafeAlternative { get; set; } = true;
     public string? Complexity { get; set; }
     public string StoragePath { get; set; } = "./data/image-generation";
     public int RetentionDays { get; set; } = 30;
