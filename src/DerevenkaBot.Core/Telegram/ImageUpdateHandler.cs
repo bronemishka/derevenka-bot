@@ -61,7 +61,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var replyPrompt = replyId != null ? conversation.FindReply(actor.ChatId, replyId.Value) :
             useActivePrompt ? conversation.FindActive(actor) : null;
         // A pending /chat invitation also requires an explicit Reply.
-        if (replyId == null && replyPrompt?.Action == "chat") replyPrompt = null;
+        if (replyId == null && replyPrompt?.Action is "chat" or "draw-edit") replyPrompt = null;
         if (explicitImagine && replyPrompt != null && (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow))
         {
             // A client may still attach an old reply target to a fresh command.
@@ -83,7 +83,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 if (replyPrompt.Owner == actor) await promptCleanup.RemoveOnCancelAsync(replyPrompt, ct);
                 return true;
             }
-            command = replyPrompt.Action switch { "chat" => "/chat", "allow" => "/allow", "revoke" => "/revoke", _ => "/imagine" };
+            command = replyPrompt.Action switch { "chat" => "/chat", "draw-edit" => "draw-edit", "allow" => "/allow", "revoke" => "/revoke", _ => "/imagine" };
             if (command is "/allow" or "/revoke" && message.TryGetProperty("forward_origin", out _))
             {
                 var forwardedUser = GetReplyUserId(message);
@@ -137,6 +137,16 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             if (!actor.IsPrivate && command == "" && !chatReply) return false;
             await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true;
         }
+        if (command == "draw-edit" && replyId is { } draftId)
+        {
+            if (chats?.Enabled != true) { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ChatDisabled, ct); return true; }
+            if (prompt.Length == 0 || HasMedia(message))
+            { await telegram.SendTextAsync(actor.ChatId, messageId, "Напиши правку к описанию текстом.", ct); return true; }
+            var edit = chats.QueueDrawingDraft(actor, messageId, draftId, key, prompt);
+            await promptCleanup.RemoveClosedAsync(actor, ct);
+            if (!edit.Queued) await telegram.SendTextAsync(actor.ChatId, messageId, edit.Text, ct);
+            return true;
+        }
         if (command == "/chat" || command == "" && chatReply)
         {
             if (chats?.Enabled != true)
@@ -188,6 +198,12 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             return true;
         }
         if (db.Run(s => s.Jobs.Any(x => x.IdempotencyKey == key) || s.Updates.Any(x => x.Id == key))) return true;
+        if (explicitImagine && replyId is { } drawingId && !HasMedia(message) &&
+            jobs.EnqueueDrawingDraft(actor, drawingId, messageId, key, prompt) is { } fromDraft)
+        {
+            await AcknowledgeImage(actor, messageId, fromDraft, null, ct);
+            return true;
+        }
         var knownReply = replyId != null && db.Run(s => s.Messages.Any(x => x.ChatId == actor.ChatId && x.MessageId == replyId));
         string? uploadKey = null;
         int? sourceId = null;
@@ -239,6 +255,12 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var result = await jobs.EnqueueAsync(new(jobKey, actor, messageId, prompt, StartNew: !continueEdit,
             RequireImage: continueEdit || sourceId != null, ReplyMessageId: sourceId, InputAssetId: boundAsset)
             { UploadKey = uploadKey, UseDraft = true }, ct);
+        await AcknowledgeImage(actor, messageId, result, replyPrompt, ct);
+        return true;
+    }
+
+    private async Task AcknowledgeImage(Actor actor, int messageId, EnqueueResult result, PromptReply? replyPrompt, CancellationToken ct)
+    {
         if (result.Accepted)
         {
             if (replyPrompt != null) conversation.Complete(replyPrompt); else conversation.ClearPrompts(actor);
@@ -249,7 +271,6 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         {
             await new ImageStatusService(db, telegram).AcknowledgeAsync(result.JobId.Value, statusMessageId, ct);
         }
-        return true;
     }
     private async Task<bool> Callback(JsonElement callback, string key, CancellationToken ct)
     {
@@ -379,8 +400,30 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         { await telegram.AnswerCallbackAsync(callbackId, Texts.OwnerRequired, ct); return true; }
         if (action is "allow" or "revoke" or "access" && !actor.IsPrivate)
         { await telegram.AnswerCallbackAsync(callbackId, Texts.PrivateAccess, ct); return true; }
-        if (action == "chat" && chats?.Enabled != true)
+        if (action is "chat" or "draw" or "revise" && chats?.Enabled != true)
         { await telegram.AnswerCallbackAsync(callbackId, Texts.ChatDisabled, ct); return true; }
+        if (action == "draw")
+        {
+            var result = chats!.QueueDrawingDraft(actor, messageId, messageId, key);
+            await telegram.AnswerCallbackAsync(callbackId, result.Text, ct);
+            return true;
+        }
+        if (action == "revise")
+        {
+            if (chats!.FindAnswer(actor, messageId, drawing: true) is not { Failed: false })
+            { await telegram.AnswerCallbackAsync(callbackId, Texts.DrawingUnavailable, ct); return true; }
+            if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }
+            await telegram.AnswerCallbackAsync(callbackId, "Напиши, что изменить.", ct);
+            await Ask(actor, messageId, "draw-edit", messageId, ct);
+            return true;
+        }
+        if (action == "render")
+        {
+            var result = jobs.EnqueueDrawingDraft(actor, messageId, messageId, key);
+            await telegram.AnswerCallbackAsync(callbackId, result?.Text ?? Texts.DrawingUnavailable, ct);
+            if (result?.Accepted == true) await AcknowledgeImage(actor, messageId, result, null, ct);
+            return true;
+        }
         if (action is "chat" or "new" or "edit" or "allow" or "revoke")
         {
             if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }

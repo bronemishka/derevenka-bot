@@ -11,6 +11,15 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         ct.ThrowIfCancellationRequested();
         return Task.FromResult(db.Run(s => Enqueue(s, command)));
     }
+    internal EnqueueResult? EnqueueDrawingDraft(Actor actor, int sourceId, int messageId, string key, string description = "") => db.Run(s =>
+    {
+        var draft = s.Chats.Find(x => x.Id == DatabaseState.ActorKey(actor))?.DrawingDrafts
+            .Find(x => !x.Failed && x.MessageIds.Contains(sourceId));
+        if (draft == null) return null;
+        var useOriginal = description.Length == 0;
+        return Enqueue(s, new(useOriginal ? "drawing:" + draft.Key : key, actor, messageId,
+            useOriginal ? draft.Answer : description, StartNew: true));
+    });
     internal string HandleModerationBlock(DatabaseState state, ImageJob blocked)
     {
         var notice = Texts.ImageBlocked(blocked.ErrorCode, blocked.AlternativePrompt != null);
@@ -53,10 +62,10 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         if (input != null && !s.Assets.Any(x => x.Id == input && x.Owner == c.Actor))
             return new(false, Texts.Unavailable);
         if (input == null && source != null) input = source.ResultAssetId;
-        var draft = c.AlternativeTo == null
+        var draft = c.AlternativeTo == null && (c.UseDraft || !c.StartNew)
             ? s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(c.Actor) && x.ExpiresAt > now) : null;
         var uploadKey = c.UploadKey;
-        if (input == null && source == null && uploadKey == null && (c.UseDraft || !c.StartNew) && draft != null)
+        if (input == null && source == null && uploadKey == null && draft != null)
         {
             uploadKey = draft.UploadKey;
             if (uploadKey == null) input = draft.AssetId;

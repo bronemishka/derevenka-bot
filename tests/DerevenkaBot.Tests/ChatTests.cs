@@ -235,6 +235,92 @@ public sealed class ChatTests : IDisposable
     private static async Task<byte[]> Png() => (await new FakeImageProvider().GenerateAsync(
         new("fake", "test", [], "low", "auto", null, "", Guid.NewGuid()), default)).Bytes;
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task DrawingDraftUsesSelectedAnswerAllowsRevisionAndOnlyRendersOnConfirmation(bool inPrivate, bool useButton)
+    {
+        var actor = new Actor(inPrivate ? 1 : -100, 1, inPrivate);
+        provider.Answer = "Обложка с маяком & морем.";
+        await DispatchAsync(Update("/chat Идея обложки", 1, actor), default);
+        var selected = telegram.Sent.Last().Id;
+        provider.Answer = "Более поздний ответ про город.";
+        await DispatchAsync(Update("/chat Другая тема", 2, actor), default);
+        await handler.HandleAsync(Update("", 3, actor, file: new("future-photo", null, null)), default);
+        var click = Callback("draw", actor, 4, selected);
+        await handler.HandleAsync(click, default); await handler.HandleAsync(click, default);
+        Assert.Empty(provider.Drawings); Assert.Empty(db.Run(s => s.Jobs));
+        provider.DrawingReply = "/imagine Маяк & море на рассвете.";
+        Assert.True(await Worker().ProcessOneAsync(default));
+        var source = Assert.Single(provider.Drawings);
+        Assert.Equal("Идея обложки", source.Prompt);
+        Assert.Equal("Обложка с маяком & морем.", source.Source.Answer);
+        Assert.Empty(db.Run(s => s.ChatRequests.Single(r => r.Id == "update:4").DrawingSource!.Answer));
+        var initial = telegram.Sent.Last();
+        Assert.Contains("Маяк &amp;", initial.Text);
+        Assert.Equal(2, db.Run(s => s.Chats.Single().Turns.Count));
+        await handler.HandleAsync(Callback("revise", actor, 5, initial.Id), default);
+        var instruction = db.Run(s => s.Prompts.Single(x => x.Action == "draw-edit"));
+        provider.DrawingReply = "Маяк & море ночью.";
+        await DispatchAsync(Update("Замени рассвет на ночь", 6, actor, instruction.MessageId), default);
+        var revision = provider.Drawings.Last();
+        Assert.True(revision.Source.IsRevision); Assert.Equal("Маяк & море на рассвете.", revision.Source.Answer);
+        Assert.Equal("Замени рассвет на ночь", revision.Prompt);
+        var preview = telegram.Sent.Last().Id;
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(db.Run(s => s.Usage));
+        var reopened = new ImageDatabase(images);
+        var restored = Handler(reopened, Service(reopened));
+        if (useButton) await restored.HandleAsync(Callback("render", actor, 7, preview), default);
+        else await restored.HandleAsync(Update("/imagine", 7, actor, preview), default);
+        await restored.HandleAsync(Callback("render", actor, 8, preview), default);
+        await restored.HandleAsync(Update("/imagine", 9, actor, preview), default);
+        var generation = reopened.Run(s => Assert.Single(s.Generations));
+        Assert.Equal("Маяк & море ночью.", generation.Prompt);
+        Assert.Empty(generation.InputAssets); Assert.Null(generation.UploadKey); Assert.Null(generation.ParentGenerationId);
+        Assert.True(reopened.Run(s => s.Drafts.Single().ExpiresAt > DateTimeOffset.UtcNow));
+        Assert.Single(reopened.Run(s => s.Jobs)); Assert.Single(reopened.Run(s => s.Usage));
+    }
+
+    [Fact]
+    public async Task DraftDeliveryRetryReusesSavedDescriptionAndLongAnswerOnlyOffersDrawingOnLastChunk()
+    {
+        provider.Answer = new string('а', 4200);
+        await DispatchAsync(Update("/chat Обложка", 1), default);
+        Assert.Equal(new[] { false, true }, telegram.OfferedDrawing.ToArray());
+        var selected = telegram.Sent.Last().Id;
+        await handler.HandleAsync(Callback("draw", User, 2, selected), default);
+        telegram.FailSend = true;
+        Assert.True(await Worker().ProcessOneAsync(default));
+        Assert.Equal(provider.Answer, Assert.Single(provider.Drawings).Source.Answer);
+        telegram.FailSend = false;
+        db.Run(s => { s.ChatRequests.Single(r => r.Id == "update:2").NextAttemptAt = DateTimeOffset.MinValue; return true; });
+        Assert.True(await Worker().ProcessOneAsync(default));
+        Assert.Single(provider.Drawings);
+        Assert.Contains("Черновик /imagine", telegram.Sent.Last().Text);
+        await DispatchAsync(Update("/chat Ещё вопрос", 3), default);
+        Assert.Equal(3, provider.Calls.Last().Count);
+        Assert.DoesNotContain(provider.Calls.Last(), message => message.Content == provider.DrawingReply);
+    }
+
+    [Fact]
+    public async Task DrawingButtonsAreBoundToOwnerChatAndCurrentHistory()
+    {
+        var actor = new Actor(-100, 1, false);
+        await DispatchAsync(Update("/chat Нарисовать дом", 1, actor), default);
+        var answer = telegram.Sent.Last().Id;
+        await handler.HandleAsync(Callback("draw", new(-100, 2, false), 2, answer), default);
+        await handler.HandleAsync(Callback("draw", User, 3, answer), default);
+        Assert.Empty(db.Run(s => s.ChatRequests.Where(r => r.DrawingSource != null).ToList()));
+        await DispatchAsync(Callback("draw", actor, 4, answer), default);
+        var preview = telegram.Sent.Last().Id;
+        await handler.HandleAsync(Callback("render", new(-100, 2, false), 5, preview), default);
+        await handler.HandleAsync(Callback("revise", actor, 6, answer), default);
+        await handler.HandleAsync(Update("/reset", 7, actor), default);
+        await handler.HandleAsync(Callback("render", actor, 8, preview), default);
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(db.Run(s => s.Chats.Single().DrawingDrafts));
+        Assert.Empty(db.Run(s => s.Prompts)); Assert.Equal(Texts.DrawingUnavailable, telegram.CallbackTexts.Last());
+    }
+
     [Fact]
     public async Task UserAndChatHistoriesAreIsolatedAndOtherUsersCannotReplyToPrivateHistory()
     {
@@ -700,6 +786,10 @@ public sealed class ChatTests : IDisposable
     {
         public ConcurrentQueue<IReadOnlyList<ChatMessage>> Calls { get; } = new();
         public string Answer { get; set; } = "Ответ помощника";
+        public string DrawingReply { get; set; } = "Маяк на берегу.";
+        public ConcurrentQueue<(string Prompt, DrawingSource Source)> Drawings { get; } = new();
+        public Task<string> PrepareDrawingAsync(string prompt, DrawingSource source, CancellationToken ct)
+        { Drawings.Enqueue((prompt, source)); return Task.FromResult(DrawingReply); }
         public bool Fail { get; set; }
         public string? Partial { get; set; }
         public TaskCompletionSource<string>? Block { get; set; }
@@ -733,6 +823,12 @@ public sealed class ChatTests : IDisposable
         public TaskCompletionSource<string> TextDraft { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool FailSend { get; set; }
         public bool FailProgress { get; set; }
+        public ConcurrentQueue<bool> OfferedDrawing { get; } = new();
+        public Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct, bool offerDrawing)
+        {
+            OfferedDrawing.Enqueue(offerDrawing);
+            return ((ITelegramGateway)this).SendChatAnswerAsync(actor, messageId, markdown, ct);
+        }
         public Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct)
         {
             if (FailSend) throw new IOException();

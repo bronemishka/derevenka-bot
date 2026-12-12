@@ -9,6 +9,30 @@ namespace DerevenkaBot.Tests;
 
 public sealed class TelegramGatewayTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatAnswerOffersDrawingAndPreviewOffersEditAndConfirmation(bool fallback)
+    {
+        var sent = new List<JsonElement>();
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            sent.Add(json.RootElement.Clone());
+            if (fallback && request.RequestUri!.AbsolutePath.EndsWith("/sendRichMessage"))
+                return new(HttpStatusCode.BadRequest) { Content = new StringContent("""{"ok":false,"error_code":400,"description":"unsupported"}""") };
+            return Success();
+        }));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        var actor = new Actor(1, 1, true);
+        await gateway.SendChatAnswerAsync(actor, 10, "Выбранный ответ", default, true);
+        Assert.All(sent, body => Assert.Contains("ai:ui:draw", body.GetProperty("reply_markup").GetRawText()));
+        await gateway.SendDrawingDraftAsync(actor, 17, "Маяк & море", default);
+        Assert.Contains("Маяк &amp; море", sent.Last().GetProperty("text").GetString());
+        Assert.Equal(17, sent.Last().GetProperty("reply_parameters").GetProperty("message_id").GetInt32());
+        foreach (var callback in new[] { "ai:ui:render", "ai:ui:revise" })
+            Assert.Contains(callback, sent.Last().GetProperty("reply_markup").GetRawText());
+    }
     [Fact]
     public async Task SdkSendsMessageWithReply()
     {

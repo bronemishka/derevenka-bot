@@ -16,8 +16,8 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
     public bool Enabled => options.Enabled;
 
     public bool IsReply(Actor actor, int messageId) => FindAnswer(actor, messageId) != null;
-    internal ChatTurn? FindAnswer(Actor actor, int messageId) => db.Run(s => s.Chats
-        .Find(x => x.Id == DatabaseState.ActorKey(actor))?.Turns.Find(x => x.MessageIds.Contains(messageId)));
+    internal ChatTurn? FindAnswer(Actor actor, int messageId, bool drawing = false) => db.Run(s => s.Chats
+        .Find(x => x.Id == DatabaseState.ActorKey(actor))?.History(drawing).Find(x => x.MessageIds.Contains(messageId)));
 
     public async Task EnqueueAsync(Actor actor, int messageId, string prompt, string key, CancellationToken ct,
         ChatScreenshot? screenshot = null)
@@ -30,19 +30,44 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
             var actorKey = DatabaseState.ActorKey(actor);
             var chat = s.Chats.Find(x => x.Id == actorKey);
             if (chat == null) { chat = new() { Id = actorKey }; s.Chats.Add(chat); }
-            s.ChatRequests.Add(new() { Id = key, Actor = actor, MessageId = messageId, Prompt = prompt, Screenshot = screenshot,
-                ConversationVersion = chat.Version, Sequence = s.ChatRequests.Select(x => x.Sequence).DefaultIfEmpty().Max() + 1 });
+            Queue(s, chat, new() { Id = key, Actor = actor, MessageId = messageId, Prompt = prompt, Screenshot = screenshot });
             ImageConversationService.CloseActive(s, actor);
             return true;
         });
     }
 
+    internal (bool Queued, string Text) QueueDrawingDraft(Actor actor, int messageId, int sourceId, string key, string? revision = null) => db.Run(s =>
+    {
+        if (!Enabled || !access.IsAllowed(s, actor)) return (false, Texts.DrawingUnavailable);
+        if (revision?.Length > options.MaxInputCharacters) return (false, $"Сократи правку до {options.MaxInputCharacters} символов.");
+        var chat = s.Chats.Find(x => x.Id == DatabaseState.ActorKey(actor));
+        var source = chat?.History(revision != null).Find(x => !x.Failed && x.MessageIds.Contains(sourceId));
+        if (chat == null || source == null) return (false, Texts.DrawingUnavailable);
+        if (s.ChatRequests.Any(x => x.Id == key) || s.Updates.Any(x => x.Id == key)) return (false, Texts.AlreadyHandled);
+        if (revision != null) ImageConversationService.CloseActive(s, actor);
+        var previous = s.ChatRequests.Where(x => x.Actor == actor && x.ConversationVersion == chat.Version &&
+            x.DrawingSource?.TurnKey == source.Key && x.Prompt == (revision ?? source.Prompt));
+        if (previous.Any(x => x.Status is JobStatus.Queued or JobStatus.Generating)) return (false, "Готовлю описание…");
+        if (previous.Any(x => chat.DrawingDrafts.Any(d => d.Key == x.Id && !d.Failed && d.MessageIds.Count > 0)))
+            return (false, "Готовый черновик уже отправлен в этот чат.");
+        Queue(s, chat, new() { Id = key, Actor = actor, MessageId = messageId, Prompt = revision ?? source.Prompt,
+            DrawingSource = new(source.Key, source.Answer, revision != null) });
+        return (true, "Готовлю описание…");
+    });
+
+    private static void Queue(DatabaseState state, ChatConversation chat, ChatRequest request)
+    {
+        request.ConversationVersion = chat.Version;
+        request.Sequence = state.ChatRequests.Select(x => x.Sequence).DefaultIfEmpty().Max() + 1;
+        state.ChatRequests.Add(request);
+    }
+
     public void Reset(Actor actor) => db.Run(s =>
     {
         var chat = s.Chats.Find(x => x.Id == DatabaseState.ActorKey(actor));
-        if (chat != null) { chat.Version++; chat.Turns.Clear(); }
+        if (chat != null) { chat.Version++; chat.Turns.Clear(); chat.DrawingDrafts.Clear(); }
         foreach (var request in s.ChatRequests.Where(x => x.Actor == actor && x.Status is JobStatus.Queued or JobStatus.Generating))
-        { request.Status = JobStatus.Cancelled; request.LeaseOwner = null; }
+            request.Finish(JobStatus.Cancelled);
         return true;
     });
 
@@ -65,6 +90,7 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
     public async Task ReplyAsync(Actor actor, int messageId, string prompt, string key, CancellationToken ct, ChatRequest? request = null)
     {
         if (!await ValidateAsync(actor, messageId, prompt, ct)) return;
+        var drawing = request?.DrawingSource != null;
         var actorKey = DatabaseState.ActorKey(actor);
         var version = request?.ConversationVersion ?? db.Run(s => s.Chats.Find(x => x.Id == actorKey)?.Version ?? 0);
         var gate = gates.GetOrAdd($"{actorKey}:{version}", _ => new(1, 1));
@@ -82,24 +108,35 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                 return (Chat: (ChatConversation?)chat, Duplicate: duplicate);
             });
             if (state.Chat == null) return;
-            var turn = state.Chat.Turns.Find(x => x.Key == key);
+            var turn = state.Chat.History(drawing).Find(x => x.Key == key);
             if (state.Duplicate && turn == null) return;
             if (!state.Duplicate)
             {
-                var history = state.Chat.Turns.Where(x => !x.Failed).TakeLast(options.HistoryTurns)
-                    .SelectMany(x => new[] { new ChatMessage("user", x.Prompt), new ChatMessage("assistant", x.Answer) }).ToList();
                 turn = new() { Key = key, Prompt = prompt, Screenshot = request?.Screenshot };
-                var snapshot = "";
+                var snapshot = drawing ? "Готовлю описание для /imagine…" : "";
                 using var progress = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var progressTask = ProgressAsync(actor, state.Chat.Version, request, Guid.NewGuid(), () => Volatile.Read(ref snapshot), progress.Token);
                 try
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
-                    var image = turn.Screenshot == null ? null : await ReadScreenshotAsync(turn.Screenshot, timeout.Token);
-                    history.Add(new("user", prompt) { Image = image });
-                    if (image != null && !db.Run(s => IsCurrent(s, actor, request))) return;
-                    turn.Answer = await provider.ReplyStreamingAsync(history, text => Volatile.Write(ref snapshot, text), timeout.Token);
+                    if (request?.DrawingSource is { } source)
+                    {
+                        var description = (await provider.PrepareDrawingAsync(prompt, source, timeout.Token)).Trim();
+                        if (description.StartsWith("/imagine", StringComparison.OrdinalIgnoreCase) &&
+                            (description.Length == 8 || char.IsWhiteSpace(description[8]))) description = description[8..].Trim();
+                        if (description.Length > 3000) throw new ProviderException("drawing_prompt_too_long");
+                        turn.Answer = description;
+                    }
+                    else
+                    {
+                        var history = state.Chat.Turns.Where(x => !x.Failed).TakeLast(options.HistoryTurns)
+                            .SelectMany(x => new[] { new ChatMessage("user", x.Prompt), new ChatMessage("assistant", x.Answer) }).ToList();
+                        var image = turn.Screenshot == null ? null : await ReadScreenshotAsync(turn.Screenshot, timeout.Token);
+                        history.Add(new("user", prompt) { Image = image });
+                        if (image != null && !db.Run(s => IsCurrent(s, actor, request))) return;
+                        turn.Answer = await provider.ReplyStreamingAsync(history, text => Volatile.Write(ref snapshot, text), timeout.Token);
+                    }
                     if (string.IsNullOrWhiteSpace(turn.Answer)) throw new ProviderException("chat_empty_response");
                 }
                 catch (Exception ex) when (ex is ProviderException or HttpRequestException or JsonException or IOException ||
@@ -110,7 +147,7 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                     {
                         ProviderException { Code: "chat_web_search_unavailable" } => Texts.ChatSearchUnavailable,
                         ProviderException { Code: "chat_screenshot" } => Texts.ChatScreenshotUnavailable,
-                        _ => Texts.ChatFailure
+                        _ => drawing ? Texts.DrawingFailure : Texts.ChatFailure
                     };
                     turn.Failed = true;
                 }
@@ -124,20 +161,21 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                 {
                     var chat = s.Chats.Single(x => x.Id == actorKey);
                     if (chat.Version != state.Chat.Version || !IsCurrent(s, actor, request)) return false;
-                    chat.Turns.Add(turn);
-                    chat.Turns = chat.Turns.TakeLast(options.HistoryTurns).ToList();
+                    chat.Remember(turn, options.HistoryTurns, drawing);
                     return true;
                 })) return;
             }
-            var chunks = Chunks(turn!.Answer).ToArray();
+            var chunks = drawing ? [turn!.Answer] : Chunks(turn!.Answer).ToArray();
             // A Telegram retry reuses the saved answer, without another paid request.
             for (var i = turn.MessageIds.Count; i < chunks.Length; i++)
             {
                 if (!db.Run(s => IsCurrent(s, actor, request) && s.Chats.Single(x => x.Id == actorKey).Version == state.Chat.Version)) return;
-                var sent = await telegram.SendChatAnswerAsync(actor, messageId, chunks[i], ct);
+                var sent = drawing && !turn.Failed
+                    ? await telegram.SendDrawingDraftAsync(actor, messageId, turn.Answer, ct)
+                    : await telegram.SendChatAnswerAsync(actor, messageId, chunks[i], ct, offerDrawing: !turn.Failed && i == chunks.Length - 1);
                 db.Run(s =>
                 {
-                    if (IsCurrent(s, actor, request)) s.Chats.Single(x => x.Id == actorKey).Turns.Find(x => x.Key == key)?.MessageIds.Add(sent);
+                    if (IsCurrent(s, actor, request)) s.Chats.Single(x => x.Id == actorKey).History(drawing).Find(x => x.Key == key)?.MessageIds.Add(sent);
                     return true;
                 });
             }

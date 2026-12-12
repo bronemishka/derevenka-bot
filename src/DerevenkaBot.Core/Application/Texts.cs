@@ -13,6 +13,15 @@ public static class Texts
     public const string ChatFailure = "Не получилось ответить. Попробуй ещё раз: /chat и твой вопрос.";
     public const string ChatSearchUnavailable = "Сервис отклонил веб-поиск. Владелец бота может проверить доступ модели к поиску или отключить Chat.WebSearchEnabled.";
     public const string ChatInterrupted = "Не удалось закончить ответ. Отправь вопрос ещё раз через /chat.";
+    public const string DrawingUnavailable = "Этот черновик или ответ уже недоступен. Выбери сообщение из своего текущего диалога.";
+    public const string DrawingFailure = "Не получилось подготовить описание. Попробуй ещё раз под исходным сообщением.";
+    internal static string DrawingInstructions(bool revision) => (revision
+        ? "Обнови описание изображения по последней правке пользователя. Сохрани остальные детали."
+        : "Подготовь самостоятельное описание одной иллюстрации для /imagine по вопросу пользователя и выбранному ответу. " +
+          "Сохрани конкретные пожелания к сюжету, стилю, композиции и формату.") +
+        " Верни только готовое описание на языке пользователя, до 600 символов, без команды, ссылок, Markdown и пояснений.";
+    public static string DrawingDraft(string description) => "🎨 <b>Черновик /imagine</b>\n\n" + Escape(description) +
+        "\n\nНажми «Нарисовать» или ответь на этот черновик командой /imagine. Чтобы поменять детали, нажми «Внести правку».";
     public static string Escape(string? text) => WebUtility.HtmlEncode(text ?? "");
     public static string Plain(string html) => WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", ""));
     public static string Toast(string html)
@@ -148,6 +157,7 @@ public static class Texts
     public static string Prompt(string action, Actor actor) => (action switch
     {
         "chat" => "💬 <b>О чём поговорим?</b>\nМожно приложить скриншот к вопросу. Например, «Что означает ошибка на экране?»",
+        "draw-edit" => "✏️ <b>Что поменять в описании?</b>\nНапример, «оставь маяк, но замени день на ночь». Пришлю обновлённый черновик.",
         "new" => "✨ <b>Что нарисовать?</b>\nОпиши сюжет, например «вертикальная открытка с маяком». Можешь приложить фото или альбом и написать в подписи, что изменить.",
         "allow" => "🤝 <b>Кому дать доступ?</b>\nПерешли сообщение человека или напиши его ID. Узнать свой ID можно через /ai_id.",
         "revoke" => "🔐 <b>У кого убрать доступ?</b>\nПерешли сообщение человека или напиши его ID.",

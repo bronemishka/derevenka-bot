@@ -90,18 +90,29 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         { progressBackoff[actor.ChatId] = DateTimeOffset.UtcNow.AddSeconds(Math.Max(1, ex.Parameters?.RetryAfter ?? 30)); }
     }
 
-    public async Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct)
+    public Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct) =>
+        SendChatAnswerAsync(actor, messageId, markdown, ct, false);
+
+    public async Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct, bool offerDrawing)
     {
+        var keyboard = offerDrawing ? new InlineKeyboardMarkup(Button("🎨 Нарисовать по ответу", "ai:ui:draw")) : null;
         try
         {
             return (await client.SendRichMessage(actor.ChatId, new InputRichMessage { Html = ChatHtml(markdown) },
-                replyParameters: Reply(messageId), cancellationToken: ct)).Id;
+                replyParameters: Reply(messageId), replyMarkup: keyboard, cancellationToken: ct)).Id;
         }
         catch (ApiRequestException ex) when (ex.ErrorCode is 400 or 404)
         {
-            return await SendTextAsync(actor.ChatId, messageId, ChatCitationLinks.ToTelegramHtml(markdown), ct);
+            return (await client.SendMessage(actor.ChatId, ChatCitationLinks.ToTelegramHtml(markdown), parseMode: ParseMode.Html,
+                replyParameters: Reply(messageId), replyMarkup: keyboard, linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct)).Id;
         }
     }
+
+    public async Task<int> SendDrawingDraftAsync(Actor actor, int messageId, string description, CancellationToken ct) =>
+        (await client.SendMessage(actor.ChatId, Texts.DrawingDraft(description), parseMode: ParseMode.Html,
+            replyParameters: Reply(messageId), replyMarkup: new InlineKeyboardMarkup(
+                Button("🎨 Нарисовать", "ai:ui:render", KeyboardButtonStyle.Primary), Button("✏️ Внести правку", "ai:ui:revise")),
+            linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct)).Id;
 
     private async Task SendChatDraftAsync(long chatId, long draftId, string? text, CancellationToken ct)
     {

@@ -5,6 +5,8 @@ namespace DerevenkaBot.Core.Application;
 public interface IChatProvider
 {
     Task<string> ReplyAsync(IReadOnlyList<ChatMessage> messages, CancellationToken ct);
+    Task<string> PrepareDrawingAsync(string prompt, DrawingSource source, CancellationToken ct) =>
+        ReplyAsync([new("user", Texts.DrawingInstructions(source.IsRevision)), new("user", source.Answer), new("user", prompt)], ct);
     async Task<string> ReplyStreamingAsync(IReadOnlyList<ChatMessage> messages, Action<string> onText, CancellationToken ct)
     {
         var answer = await ReplyAsync(messages, ct);
@@ -48,6 +50,10 @@ public interface ITelegramGateway
     Task ShowChatProgressAsync(Actor actor, Guid draftId, CancellationToken ct, string? text = null) => ShowTypingAsync(actor.ChatId, ct);
     Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct) =>
         SendTextAsync(actor.ChatId, messageId, ChatCitationLinks.ToTelegramHtml(markdown), ct);
+    Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct, bool offerDrawing) =>
+        SendChatAnswerAsync(actor, messageId, markdown, ct);
+    Task<int> SendDrawingDraftAsync(Actor actor, int messageId, string description, CancellationToken ct) =>
+        SendTextAsync(actor.ChatId, messageId, Texts.DrawingDraft(description), ct);
     async Task<GenerationProgressMode> ShowGenerationProgressAsync(ImageJob job, CancellationToken ct)
     { await ShowGeneratingAsync(job.Actor.ChatId, ct); return GenerationProgressMode.StatusMessage; }
     Task DeleteStatusAsync(long chatId, int messageId, CancellationToken ct) => Task.CompletedTask;

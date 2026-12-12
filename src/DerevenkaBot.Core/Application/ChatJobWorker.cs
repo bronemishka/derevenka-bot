@@ -39,7 +39,7 @@ public sealed class ChatJobWorker(ImageDatabase db, ImageOptions images, ChatOpt
             {
                 var chat = s.Chats.Find(x => x.Id == DatabaseState.ActorKey(item.Actor));
                 if (!images.Enabled || !options.Enabled || !access.IsAllowed(s, item.Actor) || chat?.Version != item.ConversationVersion)
-                { item.Status = JobStatus.Cancelled; item.LeaseOwner = null; continue; }
+                { item.Finish(JobStatus.Cancelled); continue; }
                 if (item.Status == JobStatus.Generating && item.LeaseUntil <= now)
                 {
                     RecoverAnswer(s, item);
@@ -66,10 +66,9 @@ public sealed class ChatJobWorker(ImageDatabase db, ImageOptions images, ChatOpt
                 var current = s.ChatRequests.Single(x => x.Id == request.Id);
                 if (current.LeaseOwner == owner && current.Status == JobStatus.Generating)
                 {
-                    current.Status = access.IsAllowed(s, current.Actor) && options.Enabled &&
+                    current.Finish(access.IsAllowed(s, current.Actor) && options.Enabled &&
                         s.Chats.Any(x => x.Id == DatabaseState.ActorKey(current.Actor) && x.Version == current.ConversationVersion)
-                        ? JobStatus.Completed : JobStatus.Cancelled;
-                    current.LeaseOwner = null;
+                        ? JobStatus.Completed : JobStatus.Cancelled);
                 }
                 return true;
             });
@@ -103,10 +102,11 @@ public sealed class ChatJobWorker(ImageDatabase db, ImageOptions images, ChatOpt
     private void RecoverAnswer(DatabaseState state, ChatRequest request)
     {
         var chat = state.Chats.Find(x => x.Id == DatabaseState.ActorKey(request.Actor));
-        if (chat == null || chat.Version != request.ConversationVersion || chat.Turns.Any(x => x.Key == request.Id) ||
+        var drawing = request.DrawingSource != null;
+        if (chat == null || chat.Version != request.ConversationVersion || chat.History(drawing).Any(x => x.Key == request.Id) ||
             !state.Updates.Any(x => x.Id == request.Id)) return;
-        chat.Turns.Add(new() { Key = request.Id, Prompt = request.Prompt, Answer = Texts.ChatInterrupted, Failed = true });
-        chat.Turns = chat.Turns.TakeLast(options.HistoryTurns).ToList();
+        chat.Remember(new() { Key = request.Id, Prompt = request.Prompt, Answer = drawing ? Texts.DrawingFailure : Texts.ChatInterrupted,
+            Failed = true }, options.HistoryTurns, drawing);
     }
 
     private async Task Heartbeat(string id, string owner, CancellationToken ct)

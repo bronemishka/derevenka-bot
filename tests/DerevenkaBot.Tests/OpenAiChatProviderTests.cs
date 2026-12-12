@@ -8,6 +8,25 @@ namespace DerevenkaBot.Tests;
 
 public sealed class OpenAiChatProviderTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DrawingPreparationUsesTheSelectedAnswerAndUserInstructionWithoutWebTools(bool revision)
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var root = json.RootElement;
+            Assert.Empty(root.GetProperty("tools").EnumerateArray());
+            Assert.Contains(revision ? "правке" : "иллюстрации", root.GetProperty("instructions").GetString());
+            var messages = root.GetProperty("input").EnumerateArray().ToArray();
+            Assert.Contains(messages, x => x.GetProperty("role").GetString() == "assistant" && x.GetProperty("content").GetString() == "Про маяк");
+            Assert.Contains(messages, x => x.GetProperty("role").GetString() == "user" && x.GetProperty("content").GetString() == "Зимний пейзаж");
+            return Response("""{"output":[{"type":"message","content":[{"type":"output_text","text":"Белый маяк зимой"}]}]}""");
+        })) { BaseAddress = new("https://api.openai.com/v1/") };
+        Assert.Equal("Белый маяк зимой", await new OpenAiChatProvider(http, new(), new())
+            .PrepareDrawingAsync("Зимний пейзаж", new("id", "Про маяк", revision), default));
+    }
     [Fact]
     public async Task SendsScreenshotAndQuestionTogetherAsResponsesContent()
     {
@@ -24,6 +43,17 @@ public sealed class OpenAiChatProviderTests
         })) { BaseAddress = new("https://api.openai.com/v1/") };
         Assert.Equal("ответ", await new OpenAiChatProvider(http, new(), new()).ReplyAsync(
             [new("user", "Что на экране?") { Image = new([1, 2, 3], "image/png") }], default));
+    }
+
+    [Fact]
+    public async Task RefusalIsNeverPresentedAsADrawingDescription()
+    {
+        using var http = new HttpClient(new Stub(_ => Task.FromResult(Response(
+            """{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Не удалось подготовить описание."}]}]}"""))))
+            { BaseAddress = new("https://api.openai.com/v1/") };
+        var provider = new OpenAiChatProvider(http, new(), new());
+        var failure = await Assert.ThrowsAsync<ProviderException>(() => provider.PrepareDrawingAsync("тема", new("id", "ответ", false), default));
+        Assert.Equal("drawing_refused", failure.Code);
     }
     [Fact]
     public async Task StreamsTextBeforeHttpBodyCompletes()
