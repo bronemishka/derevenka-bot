@@ -2,6 +2,7 @@ using DerevenkaBot.Core.Application;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 
 namespace DerevenkaBot.Core.Telegram;
@@ -43,8 +44,9 @@ public sealed class TelegramCommandMenu(ITelegramBotClient client, ImageOptions 
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
-                // Telegram errors may contain the token-bearing URL; log only the exception type.
-                logger.LogWarning("Cannot register Telegram commands: {Type}. Retrying in 30 seconds", ex.GetType().Name);
+                // The exception message may contain the token-bearing URL.
+                logger.LogWarning("Cannot register Telegram commands: {Type}, status {Status}. Retrying in 30 seconds",
+                    ex.GetType().Name, ex is ApiRequestException apiError ? apiError.ErrorCode : (int?)null);
             }
             try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }

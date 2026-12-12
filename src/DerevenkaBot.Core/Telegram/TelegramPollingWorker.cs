@@ -2,6 +2,7 @@ using DerevenkaBot.Core.Infrastructure;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types.Enums;
 
 namespace DerevenkaBot.Core.Telegram;
@@ -11,6 +12,7 @@ public sealed class TelegramPollingWorker(ITelegramBotClient client, TelegramOpt
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var connected = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -21,6 +23,11 @@ public sealed class TelegramPollingWorker(ITelegramBotClient client, TelegramOpt
                     .Select(x => long.Parse(x.Id[5..], System.Globalization.CultureInfo.InvariantCulture)).DefaultIfEmpty(-1).Max() + 1);
                 var updates = await client.GetUpdates(offset: checked((int)offset), timeout: 25,
                     allowedUpdates: [UpdateType.Message, UpdateType.CallbackQuery], cancellationToken: stoppingToken);
+                if (!connected)
+                {
+                    logger.LogInformation("Telegram polling connected");
+                    connected = true;
+                }
                 foreach (var update in updates)
                 {
                     await handler.HandleAsync(update, stoppingToken);
@@ -31,7 +38,9 @@ public sealed class TelegramPollingWorker(ITelegramBotClient client, TelegramOpt
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogWarning("Telegram polling failed: {Type}", ex.GetType().Name);
+                connected = false;
+                logger.LogWarning("Telegram polling failed: {Type}, status {Status}",
+                    ex.GetType().Name, ex is ApiRequestException apiError ? apiError.ErrorCode : (int?)null);
                 await Task.Delay(3000, stoppingToken);
             }
         }

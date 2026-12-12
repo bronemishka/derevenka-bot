@@ -29,8 +29,14 @@ public static class DependencyInjection
         services.AddSingleton<AccessRequestService>();
         services.AddSingleton<IImageJobService>(sp => sp.GetRequiredService<ImageJobService>());
         services.AddSingleton<ImageUpdateHandler>();
-        services.TryAddSingleton<ITelegramBotClient>(_ => new TelegramBotClient(
-            new TelegramBotClientOptions(telegram.Token) { RetryCount = 0 }, new HttpClient { Timeout = TimeSpan.FromSeconds(60) }));
+        services.TryAddSingleton<ITelegramBotClient>(_ =>
+        {
+            var handler = new HttpClientHandler();
+            if (!string.IsNullOrWhiteSpace(telegram.ProxyUrl))
+                handler.Proxy = new System.Net.WebProxy(telegram.ProxyUrl);
+            var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+            return new TelegramBotClient(new TelegramBotClientOptions(telegram.Token) { RetryCount = 0 }, http);
+        });
         services.AddSingleton<TelegramGateway>();
         services.AddSingleton<ITelegramGateway>(sp => sp.GetRequiredService<TelegramGateway>());
         services.AddSingleton<IImageGenerationProvider>(_ => options.UseFakeProvider ? new FakeImageProvider() :
