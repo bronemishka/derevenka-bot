@@ -9,6 +9,23 @@ namespace DerevenkaBot.Tests;
 public sealed class OpenAiChatProviderTests
 {
     [Fact]
+    public async Task SendsScreenshotAndQuestionTogetherAsResponsesContent()
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var content = json.RootElement.GetProperty("input")[0].GetProperty("content");
+            Assert.Equal("input_text", content[0].GetProperty("type").GetString());
+            Assert.Equal("Что на экране?", content[0].GetProperty("text").GetString());
+            Assert.Equal("input_image", content[1].GetProperty("type").GetString());
+            Assert.Equal("data:image/png;base64,AQID", content[1].GetProperty("image_url").GetString());
+            Assert.Equal("high", content[1].GetProperty("detail").GetString());
+            return Response("""{"output":[{"type":"message","content":[{"type":"output_text","text":"ответ"}]}]}""");
+        })) { BaseAddress = new("https://api.openai.com/v1/") };
+        Assert.Equal("ответ", await new OpenAiChatProvider(http, new(), new()).ReplyAsync(
+            [new("user", "Что на экране?") { Image = new([1, 2, 3], "image/png") }], default));
+    }
+    [Fact]
     public async Task StreamsTextBeforeHttpBodyCompletes()
     {
         var head = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Привет\"}\n\n";

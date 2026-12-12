@@ -12,7 +12,7 @@ using DomainInputFile = DerevenkaBot.Core.Domain.InputFile;
 
 namespace DerevenkaBot.Core.Telegram;
 
-public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions images, TelegramOptions? options = null) : ITelegramGateway
+public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions images, TelegramOptions? options = null, ChatOptions? chat = null) : ITelegramGateway
 {
     private readonly TelegramOptions settings = options ?? new();
     private readonly ConcurrentDictionary<long, byte> unsupportedDraftChats = new();
@@ -247,7 +247,10 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         [
             [Button("✏️ Изменить", "ai:c:" + generationId, KeyboardButtonStyle.Primary), Button("✨ Новая картинка", "ai:ui:new")]
         ];
-        if (!document) actions.Add([Button("📎 Скачать PNG", "ai:o:" + generationId)]);
+        var extra = new List<InlineKeyboardButton>();
+        if (chat?.Enabled != false) extra.Add(Button("💬 Обсудить", "ai:q:" + generationId));
+        if (!document) extra.Add(Button("📎 Скачать PNG", "ai:o:" + generationId));
+        if (extra.Count > 0) actions.Add(extra.ToArray());
         var markup = new InlineKeyboardMarkup(actions);
         var caption = $"{Texts.Ready}\nОригинал PNG · {asset.Width} × {asset.Height} пикс.";
         if (job.AlternativePrompt is { } alternative)

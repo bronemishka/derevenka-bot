@@ -40,6 +40,7 @@ public sealed class TelegramGatewayTests
             else Assert.DoesNotContain("Смягчённый вариант", body);
             Assert.Contains("ai:ui:new", body);
             Assert.Contains("ai:c:" + node.ToString("N"), body);
+            Assert.Contains("ai:q:" + node.ToString("N"), body);
             if (document) Assert.DoesNotContain("ai:o:", body);
             else Assert.Contains("ai:o:" + node.ToString("N"), body);
             Assert.Contains("primary", body);

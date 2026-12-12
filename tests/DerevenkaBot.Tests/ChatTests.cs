@@ -157,6 +157,84 @@ public sealed class ChatTests : IDisposable
         Assert.Equal(3, provider.Calls.Last().Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ScreenshotQuestionAndFollowupKeepTheSelectedFileAcrossRestart(bool inCaption)
+    {
+        var image = new InputFile("selected", "image/png", null);
+        telegram.DownloadBytes = await Png();
+        var update = inCaption ? Update("/chat Что за ошибка?", 10, file: image)
+            : Update("/chat Что за ошибка?", 10, replyId: 7, repliedFile: image);
+        await handler.HandleAsync(update, default);
+        await handler.HandleAsync(update, default);
+        var restored = new ImageDatabase(images);
+        var service = Service(restored);
+        Assert.True(await Worker(restored, service).ProcessOneAsync(default));
+        var answerId = telegram.Sent.Single().Id;
+        var first = Assert.Single(Assert.Single(provider.Calls));
+        Assert.Equal("Что за ошибка?", first.Content);
+        Assert.Equal("image/png", first.Image!.ContentType);
+        Assert.Equal(telegram.DownloadBytes, first.Image.Bytes);
+        await DispatchAsync(Update("А строкой выше?", 11, replyId: answerId), default);
+        Assert.NotNull(provider.Calls.Last()[^1].Image);
+        Assert.All(provider.Calls.Last().SkipLast(1), m => Assert.Null(m.Image));
+        await DispatchAsync(Update("/chat Другой вопрос", 12), default);
+        Assert.All(provider.Calls.Last(), m => Assert.Null(m.Image));
+        Assert.Equal(new[] { "selected", "selected" }, telegram.Downloads.ToArray());
+        Assert.Empty(db.Run(s => s.Jobs)); Assert.Empty(db.Run(s => s.Drafts));
+    }
+
+    [Fact]
+    public async Task EmptyScreenshotQuestionWaitsForItsOwnerAndPreservesOrdinaryPhotoDraft()
+    {
+        telegram.DownloadBytes = await Png();
+        var actor = new Actor(-100, 1, false);
+        await handler.HandleAsync(Update("", 10, actor, file: new("future-imagine", null, null)), default);
+        await handler.HandleAsync(Update("/chat", 11, actor, file: new("screenshot", null, null)), default);
+        var prompt = Assert.Single(db.Run(s => s.Prompts));
+        Assert.Empty(provider.Calls); Assert.Empty(telegram.Downloads);
+        await handler.HandleAsync(Update("Мой вопрос", 12, new(-100, 2, false), prompt.MessageId), default);
+        Assert.Empty(db.Run(s => s.ChatRequests));
+        await DispatchAsync(Update("Что в окне?", 13, actor, prompt.MessageId), default);
+        Assert.Equal("screenshot", Assert.Single(telegram.Downloads));
+        Assert.Single(db.Run(s => s.Drafts));
+        Assert.True(db.Run(s => s.Prompts.Single().Removed));
+    }
+
+    [Fact]
+    public async Task DiscussPublishedImageUsesItsOriginalAndChecksTheChatAndMessage()
+    {
+        var store = new LocalAssetStore(images, db);
+        var original = await store.SaveAsync(new MemoryStream(await Png()), "image/png", default);
+        var group = new Actor(-100, 1, false);
+        var generation = Guid.NewGuid();
+        db.Run(s => { s.Messages.Add(new("group:99", group.ChatId, 99, generation, original.Id, true)); return true; });
+        var action = "ai:q:" + generation.ToString("N");
+        await handler.HandleAsync(Callback("", User, 1, data: action), default);
+        await handler.HandleAsync(Callback("", group, 2, 98, action), default);
+        Assert.Empty(db.Run(s => s.Prompts));
+        await handler.HandleAsync(Callback("", group, 3, data: action), default);
+        var prompt = Assert.Single(db.Run(s => s.Prompts));
+        await DispatchAsync(Update("Что на картинке?", 4, group, prompt.MessageId), default);
+        Assert.NotNull(Assert.Single(Assert.Single(provider.Calls)).Image);
+        Assert.Empty(telegram.Downloads);
+    }
+
+    [Fact]
+    public async Task InvalidScreenshotDoesNotSendATextOnlyQuestionOrRetryTheModel()
+    {
+        telegram.DownloadBytes = [1, 2, 3];
+        var invalid = Update("/chat Что за ошибка?", 22, file: new("broken", "image/png", null));
+        await DispatchAsync(invalid, default);
+        await DispatchAsync(invalid, default);
+        Assert.Empty(provider.Calls); Assert.Single(telegram.Downloads);
+        Assert.Equal(Texts.ChatScreenshotUnavailable, telegram.Sent.Single().Text);
+    }
+
+    private static async Task<byte[]> Png() => (await new FakeImageProvider().GenerateAsync(
+        new("fake", "test", [], "low", "auto", null, "", Guid.NewGuid()), default)).Bytes;
+
     [Fact]
     public async Task UserAndChatHistoriesAreIsolatedAndOtherUsersCannotReplyToPrivateHistory()
     {
@@ -575,17 +653,17 @@ public sealed class ChatTests : IDisposable
         Assert.Equal("сохранённый ответ", telegram.Sent.Single().Text);
     }
 
-    private static JsonElement Callback(string action, Actor actor, int id) => JsonSerializer.SerializeToElement(new
+    private static JsonElement Callback(string action, Actor actor, int id, int messageId = 99, string? data = null) => JsonSerializer.SerializeToElement(new
     {
         update_id = id,
         callback_query = new
         {
-            id = "callback-" + id, data = "ai:ui:" + action, from = new { id = actor.UserId },
-            message = new { message_id = 99, chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" } }
+            id = "callback-" + id, data = data ?? "ai:ui:" + action, from = new { id = actor.UserId },
+            message = new { message_id = messageId, chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" } }
         }
     });
 
-    private static JsonElement Update(string text, int id, Actor? actor = null, int? replyId = null)
+    private static JsonElement Update(string text, int id, Actor? actor = null, int? replyId = null, InputFile? file = null, InputFile? repliedFile = null)
     {
         actor ??= User;
         var message = new Dictionary<string, object>
@@ -593,7 +671,18 @@ public sealed class ChatTests : IDisposable
             ["message_id"] = id, ["date"] = 0, ["text"] = text, ["from"] = new { id = actor.UserId, is_bot = false },
             ["chat"] = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" }
         };
-        if (replyId != null) message["reply_to_message"] = new { message_id = replyId.Value, from = new { id = 123, is_bot = true } };
+        if (file != null)
+        {
+            message.Remove("text"); message["caption"] = text;
+            if (file.MimeType == null) message["photo"] = new[] { new { file_id = file.FileId } };
+            else message["document"] = new { file_id = file.FileId, mime_type = file.MimeType };
+        }
+        if (replyId != null)
+        {
+            var reply = new Dictionary<string, object> { ["message_id"] = replyId.Value, ["from"] = new { id = 123, is_bot = true } };
+            if (repliedFile != null) reply["document"] = new { file_id = repliedFile.FileId, mime_type = repliedFile.MimeType };
+            message["reply_to_message"] = reply;
+        }
         return JsonSerializer.SerializeToElement(new { update_id = id, message });
     }
 
@@ -657,7 +746,10 @@ public sealed class ChatTests : IDisposable
             return Task.CompletedTask;
         }
         public Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct) => throw new NotSupportedException();
-        public Task<Stream> DownloadAsync(InputFile file, CancellationToken ct) => throw new NotSupportedException();
+        public byte[] DownloadBytes { get; set; } = [];
+        public ConcurrentQueue<string> Downloads { get; } = new();
+        public Task<Stream> DownloadAsync(InputFile file, CancellationToken ct)
+        { Downloads.Enqueue(file.FileId); return Task.FromResult<Stream>(new MemoryStream(DownloadBytes)); }
         public Task AnswerCallbackAsync(string id, string text, CancellationToken ct)
         { CallbackTexts.Enqueue(text); return Task.CompletedTask; }
     }

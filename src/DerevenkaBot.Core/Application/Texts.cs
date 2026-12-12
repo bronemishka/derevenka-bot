@@ -8,7 +8,8 @@ namespace DerevenkaBot.Core.Application;
 public static class Texts
 {
     public const string ChatDisabled = "💬 Чат сейчас недоступен. Попробуй позже.";
-    public const string ChatTextOnly = "💬 Напиши вопрос текстом после /chat или ответь на моё сообщение.";
+    public const string ChatScreenshotUnavailable = "Не удалось прочитать изображение. Пришли скриншот как фото или файл PNG, JPEG или WebP. Если файл большой, вырежи нужную область.";
+    public const string ChatSingleScreenshot = "Для разбора одного снимка ответь на него командой /chat с вопросом или пришли его отдельно.";
     public const string ChatFailure = "Не получилось ответить. Попробуй ещё раз: /chat и твой вопрос.";
     public const string ChatSearchUnavailable = "Сервис отклонил веб-поиск. Владелец бота может проверить доступ модели к поиску или отключить Chat.WebSearchEnabled.";
     public const string ChatInterrupted = "Не удалось закончить ответ. Отправь вопрос ещё раз через /chat.";
@@ -146,7 +147,7 @@ public static class Texts
     }
     public static string Prompt(string action, Actor actor) => (action switch
     {
-        "chat" => "💬 <b>О чём поговорим?</b>\nНапример, спроси «Когда следующее лунное затмение?» и попроси ссылку на источник.",
+        "chat" => "💬 <b>О чём поговорим?</b>\nМожно приложить скриншот к вопросу. Например, «Что означает ошибка на экране?»",
         "new" => "✨ <b>Что нарисовать?</b>\nОпиши сюжет, например «вертикальная открытка с маяком». Можешь приложить фото или альбом и написать в подписи, что изменить.",
         "allow" => "🤝 <b>Кому дать доступ?</b>\nПерешли сообщение человека или напиши его ID. Узнать свой ID можно через /ai_id.",
         "revoke" => "🔐 <b>У кого убрать доступ?</b>\nПерешли сообщение человека или напиши его ID.",

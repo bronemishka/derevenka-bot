@@ -84,6 +84,7 @@ public sealed record Draft(string Id, Guid AssetId, DateTimeOffset ExpiresAt)
 }
 public sealed record PromptReply(string Id, Actor Owner, int MessageId, string Action, int? SourceMessageId, DateTimeOffset ExpiresAt)
 {
+    public ChatScreenshot? Screenshot { get; init; }
     public string? UploadKey { get; init; }
     public Guid? InputAssetId { get; init; }
     public DateTimeOffset? SentAt { get; init; }

@@ -69,7 +69,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             replyPrompt = null;
             replyId = null;
         }
-        if (replyPrompt != null && (command == "" || explicitImagine && replyPrompt.Action is "new" or "edit"))
+        if (replyPrompt != null && (command == "" || explicitImagine && replyPrompt.Action is "new" or "edit" ||
+            command == "/chat" && replyPrompt.Action == "chat"))
         {
             if (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow)
             {
@@ -93,7 +94,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             replyId = replyPrompt.SourceMessageId;
         }
         else if (explicitImagine) replyPrompt = null;
-        var chatReply = replyId != null && chats?.IsReply(actor, replyId.Value) == true;
+        var chatAnswer = replyId is { } answerId ? chats?.FindAnswer(actor, answerId) : null;
+        var chatReply = chatAnswer != null;
         if (command == "" && file == null && albumId == null && !message.TryGetProperty("document", out _) && !chatReply) return false;
         if (command == "/request_access")
         { await RequestAccess(actor, from, messageId, key, ct); return true; }
@@ -135,18 +137,27 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             if (!actor.IsPrivate && command == "" && !chatReply) return false;
             await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true;
         }
-        if (command == "/chat" || command == "" && chatReply && file == null)
+        if (command == "/chat" || command == "" && chatReply)
         {
             if (chats?.Enabled != true)
             { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ChatDisabled, ct); return true; }
-            if (file != null || message.TryGetProperty("document", out _))
-            { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ChatTextOnly, ct); return true; }
+            if (albumId != null)
+            { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ChatSingleScreenshot, ct); return true; }
+            if (file == null && (HasMedia(message) || HasMedia(reply) && GetFile(reply) == null))
+            { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ChatScreenshotUnavailable, ct); return true; }
+            ChatScreenshot? screenshot = file != null ? new(File: file) : replyPrompt?.Action == "chat" ? replyPrompt.Screenshot : null;
+            if (screenshot == null && replyId is { } selected)
+            {
+                screenshot = chatAnswer?.Screenshot;
+                if (screenshot == null && PublishedAsset(actor, selected) is { } original) screenshot = new(AssetId: original.Id);
+                if (screenshot == null && GetFile(reply) is { } repliedFile) screenshot = new(File: repliedFile);
+            }
             if (prompt.Length == 0)
             {
-                if (MarkCallback(key)) await Ask(actor, messageId, "chat", null, ct);
+                if (MarkCallback(key)) await Ask(actor, messageId, "chat", null, ct, screenshot: screenshot);
                 return true;
             }
-            await chats.EnqueueAsync(actor, messageId, prompt, key, ct);
+            await chats.EnqueueAsync(actor, messageId, prompt, key, ct, screenshot);
             await promptCleanup.RemoveClosedAsync(actor, ct);
             return true;
         }
@@ -243,7 +254,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private async Task<bool> Callback(JsonElement callback, string key, CancellationToken ct)
     {
         var data = callback.TryGetProperty("data", out var d) ? d.GetString() : null;
-        if (data == null || !(data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:ar:"))) return false;
+        if (data == null || !(data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:q:") || data.StartsWith("ai:ar:"))) return false;
         var id = callback.GetProperty("id").GetString()!;
         if (!callback.TryGetProperty("message", out var message))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
@@ -263,13 +274,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (data.StartsWith("ai:ui:")) return await Navigate(data[6..], actor, messageId, id, key, callback.GetProperty("from"), ct);
         if (!Guid.TryParseExact(data[5..], "N", out var generation))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
-        var asset = access.IsAllowed(actor) ? db.Run(s =>
-        {
-            var link = s.Messages.Find(x => x.ChatId == actor.ChatId && x.MessageId == messageId && x.GenerationId == generation);
-            if (link == null || !(link.IsPublic && !actor.IsPrivate || s.Sessions.Any(y => y.Owner == actor &&
-                s.Generations.Any(g => g.Id == generation && g.SessionId == y.Id)))) return null;
-            return s.Assets.Find(x => x.Id == link.AssetId && x.ExpiresAt > DateTimeOffset.UtcNow);
-        }) : null;
+        var asset = access.IsAllowed(actor) ? PublishedAsset(actor, messageId, generation) : null;
         if (asset == null) { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
         if (data.StartsWith("ai:r:"))
         {
@@ -278,6 +283,13 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             return true;
         }
         if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(id, Texts.AlreadyHandled, ct); return true; }
+        if (data.StartsWith("ai:q:"))
+        {
+            if (chats?.Enabled != true) { await telegram.AnswerCallbackAsync(id, Texts.ChatDisabled, ct); return true; }
+            await telegram.AnswerCallbackAsync(id, "Задай вопрос об этой картинке.", ct);
+            await Ask(actor, messageId, "chat", null, ct, screenshot: new(AssetId: asset.Id));
+            return true;
+        }
         await telegram.AnswerCallbackAsync(id, data.StartsWith("ai:c:") ? "✏️ Напиши, что изменить" : "📎 Отправляю оригинал…", ct);
         if (data.StartsWith("ai:c:")) await Ask(actor, messageId, "edit", messageId, ct);
         else
@@ -297,12 +309,21 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         }
         return true;
     }
+    private StoredAsset? PublishedAsset(Actor actor, int messageId, Guid? generation = null) => db.Run(s =>
+    {
+        var link = s.Messages.Find(x => x.ChatId == actor.ChatId && x.MessageId == messageId &&
+            (generation == null || x.GenerationId == generation));
+        if (link == null || !(link.IsPublic && !actor.IsPrivate || s.Sessions.Any(y => y.Owner == actor &&
+            s.Generations.Any(g => g.Id == link.GenerationId && g.SessionId == y.Id)))) return null;
+        return s.Assets.Find(x => x.Id == link.AssetId && x.ExpiresAt > DateTimeOffset.UtcNow);
+    });
     private bool MarkCallback(string key) => db.Run(s =>
     {
         if (s.Updates.Any(x => x.Id == key)) return false;
         s.Updates.Add(new(key)); return true;
     });
-    private async Task Ask(Actor actor, int replyMessageId, string action, int? sourceMessageId, CancellationToken ct, string? uploadKey = null)
+    private async Task Ask(Actor actor, int replyMessageId, string action, int? sourceMessageId, CancellationToken ct,
+        string? uploadKey = null, ChatScreenshot? screenshot = null)
     {
         Guid? inputAssetId = null;
         if (action is "new" or "edit" && sourceMessageId == null && uploadKey == null)
@@ -317,10 +338,11 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         }
         var text = action == "edit" && uploadKey == null && inputAssetId == null && !HasEditableImage(actor, sourceMessageId)
             ? Texts.UploadFirst + (actor.IsPrivate ? "" : "\n\n" + Texts.ReplyHint(actor)) : Texts.Prompt(action, actor);
+        if (screenshot != null) text = "💬 <b>Что хочешь узнать по изображению?</b>\n" + Texts.ReplyHint(actor, true);
         var promptId = await telegram.RequestReplyAsync(actor, replyMessageId, text, ct);
         var sentAt = DateTimeOffset.UtcNow;
         conversation.Start(new($"{actor.ChatId}:{promptId}", actor, promptId, action, sourceMessageId,
-            sentAt.AddMinutes(options.DraftMinutes)) { UploadKey = uploadKey, InputAssetId = inputAssetId, SentAt = sentAt });
+            sentAt.AddMinutes(options.DraftMinutes)) { UploadKey = uploadKey, InputAssetId = inputAssetId, Screenshot = screenshot, SentAt = sentAt });
         await promptCleanup.RemoveClosedAsync(actor, ct);
     }
     private bool HasEditableImage(Actor actor, int? sourceMessageId) => db.Run(s =>

@@ -9,6 +9,21 @@ public sealed class LocalAssetStore(ImageOptions options, ImageDatabase db) : II
 {
     public async Task<StoredAsset> SaveAsync(Stream stream, string? declaredContentType, CancellationToken ct)
     {
+        var (bytes, width, height) = await NormalizeAsync(stream, declaredContentType, options, ct);
+        var id = Guid.NewGuid();
+        Directory.CreateDirectory(Path.Combine(options.StoragePath, "assets"));
+        var path = AssetPath(id);
+        await File.WriteAllBytesAsync(path + ".tmp", bytes, ct);
+        File.Move(path + ".tmp", path);
+        var asset = new StoredAsset(id, "image/png", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)),
+            width, height, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(options.RetentionDays));
+        db.Run(s => { s.Assets.Add(asset); return true; });
+        return asset;
+    }
+
+    internal static async Task<(byte[] Bytes, int Width, int Height)> NormalizeAsync(Stream stream,
+        string? declaredContentType, ImageOptions options, CancellationToken ct)
+    {
         using var bounded = new MemoryStream();
         var buffer = new byte[81920];
         int count;
@@ -31,16 +46,7 @@ public sealed class LocalAssetStore(ImageOptions options, ImageDatabase db) : II
         using var image = Orient(decoded, codec.EncodedOrigin);
         using var normalized = image.Encode(SKEncodedImageFormat.Png, 100);
         if (normalized.Size > options.MaxInputFileMb * 1024L * 1024) throw new InvalidDataException("normalized_size");
-        var bytes = normalized.ToArray();
-        var id = Guid.NewGuid();
-        Directory.CreateDirectory(Path.Combine(options.StoragePath, "assets"));
-        var path = AssetPath(id);
-        await File.WriteAllBytesAsync(path + ".tmp", bytes, ct);
-        File.Move(path + ".tmp", path);
-        var asset = new StoredAsset(id, "image/png", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)),
-            image.Width, image.Height, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(options.RetentionDays));
-        db.Run(s => { s.Assets.Add(asset); return true; });
-        return asset;
+        return (normalized.ToArray(), image.Width, image.Height);
     }
     private static SKBitmap Orient(SKBitmap source, SKEncodedOrigin origin)
     {

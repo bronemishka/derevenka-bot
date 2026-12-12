@@ -8,16 +8,19 @@ using Microsoft.Extensions.Logging;
 namespace DerevenkaBot.Core.Application;
 
 public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptions options,
-    IChatProvider provider, ITelegramGateway telegram, ILogger<ChatService> logger)
+    IChatProvider provider, ITelegramGateway telegram, ILogger<ChatService> logger, IImageAssetStore? assetStore = null)
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new();
     private readonly ImageAccessService access = new(db, images);
+    private readonly IImageAssetStore assets = assetStore ?? new LocalAssetStore(images, db);
     public bool Enabled => options.Enabled;
 
-    public bool IsReply(Actor actor, int messageId) => db.Run(s => s.Chats
-        .Find(x => x.Id == DatabaseState.ActorKey(actor))?.Turns.Any(x => x.MessageIds.Contains(messageId)) == true);
+    public bool IsReply(Actor actor, int messageId) => FindAnswer(actor, messageId) != null;
+    internal ChatTurn? FindAnswer(Actor actor, int messageId) => db.Run(s => s.Chats
+        .Find(x => x.Id == DatabaseState.ActorKey(actor))?.Turns.Find(x => x.MessageIds.Contains(messageId)));
 
-    public async Task EnqueueAsync(Actor actor, int messageId, string prompt, string key, CancellationToken ct)
+    public async Task EnqueueAsync(Actor actor, int messageId, string prompt, string key, CancellationToken ct,
+        ChatScreenshot? screenshot = null)
     {
         if (!await ValidateAsync(actor, messageId, prompt, ct)) return;
         ct.ThrowIfCancellationRequested();
@@ -27,7 +30,7 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
             var actorKey = DatabaseState.ActorKey(actor);
             var chat = s.Chats.Find(x => x.Id == actorKey);
             if (chat == null) { chat = new() { Id = actorKey }; s.Chats.Add(chat); }
-            s.ChatRequests.Add(new() { Id = key, Actor = actor, MessageId = messageId, Prompt = prompt,
+            s.ChatRequests.Add(new() { Id = key, Actor = actor, MessageId = messageId, Prompt = prompt, Screenshot = screenshot,
                 ConversationVersion = chat.Version, Sequence = s.ChatRequests.Select(x => x.Sequence).DefaultIfEmpty().Max() + 1 });
             ImageConversationService.CloseActive(s, actor);
             return true;
@@ -85,8 +88,7 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
             {
                 var history = state.Chat.Turns.Where(x => !x.Failed).TakeLast(options.HistoryTurns)
                     .SelectMany(x => new[] { new ChatMessage("user", x.Prompt), new ChatMessage("assistant", x.Answer) }).ToList();
-                history.Add(new("user", prompt));
-                turn = new() { Key = key, Prompt = prompt };
+                turn = new() { Key = key, Prompt = prompt, Screenshot = request?.Screenshot };
                 var snapshot = "";
                 using var progress = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var progressTask = ProgressAsync(actor, state.Chat.Version, request, Guid.NewGuid(), () => Volatile.Read(ref snapshot), progress.Token);
@@ -94,6 +96,9 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
+                    var image = turn.Screenshot == null ? null : await ReadScreenshotAsync(turn.Screenshot, timeout.Token);
+                    history.Add(new("user", prompt) { Image = image });
+                    if (image != null && !db.Run(s => IsCurrent(s, actor, request))) return;
                     turn.Answer = await provider.ReplyStreamingAsync(history, text => Volatile.Write(ref snapshot, text), timeout.Token);
                     if (string.IsNullOrWhiteSpace(turn.Answer)) throw new ProviderException("chat_empty_response");
                 }
@@ -101,7 +106,12 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
                     ex is OperationCanceledException && !ct.IsCancellationRequested)
                 {
                     logger.LogWarning("Chat provider failed: {Type}", ex.GetType().Name);
-                    turn.Answer = ex is ProviderException { Code: "chat_web_search_unavailable" } ? Texts.ChatSearchUnavailable : Texts.ChatFailure;
+                    turn.Answer = ex switch
+                    {
+                        ProviderException { Code: "chat_web_search_unavailable" } => Texts.ChatSearchUnavailable,
+                        ProviderException { Code: "chat_screenshot" } => Texts.ChatScreenshotUnavailable,
+                        _ => Texts.ChatFailure
+                    };
                     turn.Failed = true;
                 }
                 finally
@@ -133,6 +143,20 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
             }
         }
         finally { gate.Release(); }
+    }
+
+    private async Task<ProviderAsset> ReadScreenshotAsync(ChatScreenshot screenshot, CancellationToken ct)
+    {
+        try
+        {
+            if (screenshot.File?.Size > images.MaxInputFileMb * 1024L * 1024) throw new InvalidDataException("file_size");
+            await using var stream = screenshot.AssetId is { } id ? await assets.OpenReadAsync(id, ct)
+                : await telegram.DownloadAsync(screenshot.File!, ct);
+            var png = await LocalAssetStore.NormalizeAsync(stream, screenshot.File?.MimeType, images, ct);
+            return new(png.Bytes, "image/png");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        { throw new ProviderException("chat_screenshot"); }
     }
 
     private async Task ProgressAsync(Actor actor, int version, ChatRequest? request, Guid draftId, Func<string> getText, CancellationToken ct)
