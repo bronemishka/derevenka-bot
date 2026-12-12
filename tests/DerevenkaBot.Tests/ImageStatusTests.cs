@@ -88,6 +88,15 @@ public sealed class ImageStatusTests : IDisposable
         Assert.Equal(new[] { 10 }, telegram.Deleted);
     }
     [Fact]
+    public async Task LateAcknowledgementShowsThePersistedModerationNotice()
+    {
+        var notice = Texts.ImageBlocked("moderation_blocked_output");
+        db.Run(s => { s.Jobs[0].Status = JobStatus.Failed; s.Jobs[0].ModerationNotice = notice; return true; });
+        await Status().AcknowledgeAsync(job.Id, 10, default);
+        await Status().NotifyAsync(job.Id, notice, default);
+        Assert.Equal((10, notice), Assert.Single(telegram.Edited)); Assert.Empty(telegram.Sent);
+    }
+    [Fact]
     public async Task ConcurrentUiUpdatesFromSeparateServiceInstancesDoNotCreateDuplicateStatuses()
     {
         await Status().AcknowledgeAsync(job.Id, 10, default);

@@ -295,6 +295,33 @@ public sealed class ImageModuleTests : IDisposable
         Assert.Equal(status, db.Run(s => s.Jobs.Single().Status));
         Assert.Equal(released, db.Run(s => s.Usage.Single().Released));
     }
+    [Theory]
+    [InlineData("moderation_blocked_input", true)]
+    [InlineData("moderation_blocked_output", false)]
+    [InlineData("moderation_blocked", false)]
+    public async Task OnlyAConfirmedInputBlockReleasesReservedUsage(string code, bool released)
+    {
+        await Enqueue("budget");
+        var rejected = new ErrorProvider(false, false) { Code = code };
+        var worker = Worker(rejected);
+        Assert.True(await worker.ProcessOneAsync(default));
+        var original = db.Run(s => s.Jobs.Single());
+        Assert.Equal(released, db.Run(s => s.Usage.Single(u => u.Id == original.Id).Released));
+    }
+
+    [Theory]
+    [InlineData(true, false, JobStatus.Queued)]
+    [InlineData(false, true, JobStatus.Unknown)]
+    public async Task IndeterminateOrRetryableProviderFailuresDoNotConfirmAModerationBlock(bool retryable, bool uncertain, JobStatus expected)
+    {
+        await Enqueue("undetermined");
+        var rejected = new ErrorProvider(retryable, uncertain) { Code = "moderation_blocked" };
+        Assert.True(await Worker(rejected).ProcessOneAsync(default));
+        var only = db.Run(s => s.Jobs.Single());
+        Assert.Equal(expected, only.Status); Assert.Null(only.ModerationNotice);
+        Assert.False(db.Run(s => s.Usage.Single().Released));
+    }
+
     private ImageUpdateHandler Handler() => new(options, new() { Username = "TestBot" }, db, jobs, assets, telegram);
     [Fact]
     public async Task PrivateAdminPromptAcceptsPlainIdAndConsumesTheStepAfterSuccess()
@@ -942,7 +969,8 @@ public sealed class ImageModuleTests : IDisposable
     }
     private sealed class ErrorProvider(bool retry, bool unknown) : IImageGenerationProvider
     {
-        public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct) => throw new ProviderException("test", retry, unknown);
+        public string Code { get; init; } = "test";
+        public Task<ImageProviderResult> GenerateAsync(ImageProviderRequest request, CancellationToken ct) => throw new ProviderException(Code, retry, unknown);
         public Task<ImageProviderResult> EditAsync(ImageProviderRequest request, CancellationToken ct) => GenerateAsync(request, ct);
     }
     private sealed class FakeTelegram : ITelegramGateway

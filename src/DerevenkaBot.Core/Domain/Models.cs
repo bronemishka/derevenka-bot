@@ -61,6 +61,7 @@ public sealed class ImageJob
     public DateTimeOffset LeaseUntil { get; set; }
     public string? LeaseOwner { get; set; }
     public string? ErrorCode { get; set; }
+    public string? ModerationNotice { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 public sealed class UsageRecord

@@ -43,6 +43,8 @@ public sealed class OpenAiImageProvider(HttpClient http, ImageOptions options) :
             if (!response.IsSuccessStatusCode)
             {
                 var status = (int)response.StatusCode;
+                if (status is 400 or 403 or 422 && await ReadModerationError(response.Content, ct) is { } moderation)
+                    throw new ProviderException(moderation);
                 // A 5xx can happen after work has begun. Conservatively retain its reservation.
                 throw new ProviderException($"http_{status}", retryable: status == 429, uncertain: status >= 500);
             }
@@ -76,5 +78,30 @@ public sealed class OpenAiImageProvider(HttpClient http, ImageOptions options) :
             catch (Exception ex) when (ex is JsonException or FormatException or KeyNotFoundException or IOException or OperationCanceledException)
             { throw new ProviderException("response_unknown", uncertain: true); }
         }
+    }
+
+    private static async Task<string?> ReadModerationError(HttpContent content, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            await content.LoadIntoBufferAsync(64 * 1024, timeout.Token);
+            using var json = JsonDocument.Parse(await content.ReadAsByteArrayAsync(timeout.Token));
+            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("error", out var error) ||
+                error.ValueKind != JsonValueKind.Object || !error.TryGetProperty("code", out var code) ||
+                code.ValueKind != JsonValueKind.String || code.GetString() is not ("moderation_blocked" or "content_policy_violation"))
+                return null;
+            if (error.TryGetProperty("moderation_details", out var details) && details.ValueKind == JsonValueKind.Object &&
+                details.TryGetProperty("moderation_stage", out var stage) && stage.ValueKind == JsonValueKind.String)
+            {
+                if (stage.GetString() == "input") return ImageModeration.InputBlocked;
+                if (stage.GetString() == "output") return ImageModeration.OutputBlocked;
+            }
+            return ImageModeration.Blocked;
+        }
+        catch (Exception ex) when (ex is JsonException or HttpRequestException or IOException)
+        { return null; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
     }
 }

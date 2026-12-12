@@ -80,6 +80,36 @@ public sealed class OpenAiAdapterTests
         await new OpenAiImageProvider(http, new() { Moderation = "auto" }).GenerateAsync(Request(), default);
     }
 
+    [Theory]
+    [InlineData(400, "moderation_blocked", "input", "moderation_blocked_input")]
+    [InlineData(400, "moderation_blocked", "output", "moderation_blocked_output")]
+    [InlineData(403, "moderation_blocked", "unknown", "moderation_blocked")]
+    [InlineData(422, "content_policy_violation", null, "moderation_blocked")]
+    [InlineData(400, "invalid_value", "input", "http_400")]
+    [InlineData(500, "moderation_blocked", "input", "http_500")]
+    public async Task OnlyAnExplicitModerationErrorOnAClientRejectionIdentifiesBlockedContent(
+        int status, string code, string? stage, string expected)
+    {
+        var errorBody = JsonSerializer.Serialize(new { error = new { code, message = "private text moderation_blocked",
+            moderation_details = stage == null ? null : new { moderation_stage = stage } } });
+        using var http = Client(_ => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(errorBody) }));
+        var error = await Assert.ThrowsAsync<ProviderException>(() => new OpenAiImageProvider(http, new()).EditAsync(Request(true), default));
+        Assert.Equal(expected, error.Code);
+        Assert.False(error.Retryable);
+        Assert.DoesNotContain("private text", error.ToString());
+    }
+
+    [Fact]
+    public async Task OversizedOrMalformedErrorBodiesRemainOrdinaryApiErrors()
+    {
+        foreach (var body in new[] { "[]", "{", new string('x', 70 * 1024) })
+        {
+            using var http = Client(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(body) }));
+            var error = await Assert.ThrowsAsync<ProviderException>(() => new OpenAiImageProvider(http, new()).GenerateAsync(Request(), default));
+            Assert.Equal("http_400", error.Code);
+        }
+    }
+
     [Fact]
     public async Task NetworkDisconnectIsUncertainAndNeverRetriedByAdapter()
     {

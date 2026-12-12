@@ -30,6 +30,7 @@ public sealed class ImageStatusService(ImageDatabase db, ITelegramGateway telegr
                     JobStatus.Ready or JobStatus.Publishing => Texts.Publishing,
                     JobStatus.Completed => Texts.Delivered,
                     JobStatus.Unknown => Texts.Unknown,
+                    JobStatus.Failed when current.ModerationNotice != null => current.ModerationNotice,
                     JobStatus.Failed when current.ErrorCode?.StartsWith("input_", StringComparison.Ordinal) == true =>
                         current.LastStatusText ?? Texts.InvalidFile,
                     _ => Texts.Failure }, true, ct);

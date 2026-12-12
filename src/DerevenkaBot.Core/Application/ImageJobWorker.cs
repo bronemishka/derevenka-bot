@@ -141,23 +141,32 @@ public sealed class ImageJobWorker(ImageDatabase db, ImageOptions options, IImag
             var error = ex as ProviderException;
             var uncertain = error?.Uncertain ?? providerStarted;
             var retry = error?.Retryable == true && !uncertain && job.Attempts < options.MaxAttempts;
-            db.Run(s =>
-            {
-                var current = s.Jobs.Single(x => x.Id == job.Id);
-                if (current.LeaseOwner != owner) return false;
-                current.ErrorCode = error?.Code ?? "local_error";
-                current.Status = uncertain ? JobStatus.Unknown : retry ? JobStatus.Queued : JobStatus.Failed;
-                current.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(Math.Pow(2, job.Attempts) + Random.Shared.NextDouble() * 3);
-                if (!uncertain && !retry) s.Usage.Single(x => x.Id == job.Id).Released = true;
-                return true;
-            });
-            if (!retry) await Notify(job, error?.Code switch
+            var failureText = error?.Code switch
             {
                 "input_count" => Texts.TooManyImages(options.MaxInputImages),
                 "input_incomplete" => Texts.IncompleteAlbum,
                 "input_file" => Texts.InvalidFile,
                 _ => uncertain ? Texts.Unknown : Texts.Failure
-            }, ct);
+            };
+            var owned = db.Run(s =>
+            {
+                var current = s.Jobs.Single(x => x.Id == job.Id);
+                if (current.LeaseOwner != owner || current.Status != JobStatus.Generating) return false;
+                current.ErrorCode = error?.Code ?? "local_error";
+                current.Status = uncertain ? JobStatus.Unknown : retry ? JobStatus.Queued : JobStatus.Failed;
+                current.LeaseOwner = null;
+                current.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(Math.Pow(2, job.Attempts) + Random.Shared.NextDouble() * 3);
+                // Output filtering can happen after the model has worked. Keep its estimated cost if the stage is unknown too.
+                if (!uncertain && !retry && current.ErrorCode is not (ImageModeration.OutputBlocked or ImageModeration.Blocked))
+                    s.Usage.Single(x => x.Id == job.Id).Released = true;
+                if (current.Status == JobStatus.Failed && ImageModeration.IsBlocked(current.ErrorCode))
+                {
+                    failureText = Texts.ImageBlocked(current.ErrorCode);
+                    current.ModerationNotice = failureText;
+                }
+                return true;
+            });
+            if (owned && !retry) await Notify(job, failureText, ct);
         }
     }
     private async Task Publish(ImageJob job, string owner, CancellationToken ct)
