@@ -29,6 +29,7 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
             if (chat == null) { chat = new() { Id = actorKey }; s.Chats.Add(chat); }
             s.ChatRequests.Add(new() { Id = key, Actor = actor, MessageId = messageId, Prompt = prompt,
                 ConversationVersion = chat.Version, Sequence = s.ChatRequests.Select(x => x.Sequence).DefaultIfEmpty().Max() + 1 });
+            ImageConversationService.CloseActive(s, actor);
             return true;
         });
     }

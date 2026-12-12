@@ -19,6 +19,7 @@ public sealed class TelegramGatewayTests
             using var body = JsonDocument.Parse(bodyText);
             Assert.Equal("Html", body.RootElement.GetProperty("parse_mode").GetString());
             Assert.Equal(42, body.RootElement.GetProperty("reply_parameters").GetProperty("message_id").GetInt32());
+            Assert.False(body.RootElement.TryGetProperty("reply_markup", out _));
             return Success();
         }));
         var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
@@ -63,6 +64,7 @@ public sealed class TelegramGatewayTests
         Assert.Contains("<details>", sent[0].GetProperty("rich_message").GetProperty("html").GetString());
         foreach (var panel in sent)
         {
+            Assert.False(panel.GetProperty("reply_markup").TryGetProperty("force_reply", out _));
             var choices = panel.GetProperty("reply_markup").GetProperty("inline_keyboard")[0];
             Assert.Equal("💬 Чат", choices[0].GetProperty("text").GetString());
             Assert.Equal("ai:ui:chat", choices[0].GetProperty("callback_data").GetString());
@@ -95,7 +97,7 @@ public sealed class TelegramGatewayTests
         await gateway.SendPanelAsync(new(1, 1, true), 10, Texts.ImagesMenu(images), BotPanel.Images, false, default);
     }
     [Fact]
-    public async Task IdentityPanelUsesCopyButtonsAndForceReplyTargetsInitiator()
+    public async Task IdentityPanelCopiesTheInitiatorsUserId()
     {
         var sent = new List<JsonElement>();
         using var http = new HttpClient(new Stub(async request =>
@@ -107,10 +109,6 @@ public sealed class TelegramGatewayTests
         var actor = new Actor(-100, 77, false);
         await gateway.SendPanelAsync(actor, 10, Texts.Identity(actor), BotPanel.Identity, false, default);
         Assert.Equal("77", sent[0].GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0].GetProperty("copy_text").GetProperty("text").GetString());
-        await gateway.RequestReplyAsync(actor, 10, Texts.Prompt("new", actor), default);
-        var reply = sent[1].GetProperty("reply_markup");
-        Assert.True(reply.GetProperty("force_reply").GetBoolean()); Assert.True(reply.GetProperty("selective").GetBoolean());
-        Assert.Contains("tg://user?id=77", sent[1].GetProperty("text").GetString());
     }
     [Fact]
     public async Task CallbackToastHasNoMarkupAndFitsTelegramLimitWithoutBrokenEmoji()
@@ -178,18 +176,41 @@ public sealed class TelegramGatewayTests
         await gateway.SendPanelAsync(new(isPrivate ? 2 : -100, 2, isPrivate), 10, Texts.Denied, BotPanel.Locked, false, default);
     }
     [Fact]
-    public async Task PrivatePromptCombinesNativeReplyWithCancelButton()
+    public async Task PrivatePromptOpensReplyComposerWithCancelButton()
     {
+        var actor = new Actor(77, 77, true);
         using var http = new HttpClient(new Stub(async request =>
         {
+            Assert.EndsWith("/sendMessage", request.RequestUri!.AbsolutePath);
             using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             var markup = json.RootElement.GetProperty("reply_markup");
             Assert.True(markup.GetProperty("force_reply").GetBoolean());
+            Assert.Equal(10, json.RootElement.GetProperty("reply_parameters").GetProperty("message_id").GetInt32());
             Assert.Equal("ai:ui:cancel", markup.GetProperty("inline_keyboard")[0][0].GetProperty("callback_data").GetString());
             return Success();
         }));
         var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
-        await gateway.RequestReplyAsync(new(1, 1, true), 10, "Что нарисовать?", default);
+        await gateway.RequestReplyAsync(actor, 10, Texts.Prompt("new", actor), default);
+    }
+    [Fact]
+    public async Task GroupPromptOpensReplyComposerForTheInitiator()
+    {
+        var actor = new Actor(-100, 77, false);
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            Assert.EndsWith("/sendMessage", request.RequestUri!.AbsolutePath);
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var message = json.RootElement;
+            var markup = message.GetProperty("reply_markup");
+            Assert.True(markup.GetProperty("force_reply").GetBoolean());
+            Assert.True(markup.GetProperty("selective").GetBoolean());
+            Assert.Equal(10, message.GetProperty("reply_parameters").GetProperty("message_id").GetInt32());
+            Assert.Contains("tg://user?id=77", message.GetProperty("text").GetString());
+            Assert.Contains("/cancel", message.GetProperty("text").GetString());
+            return Success();
+        }));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        await gateway.RequestReplyAsync(actor, 10, Texts.Prompt("new", actor), default);
     }
     [Fact]
     public async Task PrivateRichNavigationEditsExistingPanelInsteadOfSendingNewMessage()

@@ -11,6 +11,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
 {
     private readonly ImageAccessService access = new(db, options);
     private readonly ImageConversationService conversation = new(db);
+    private readonly PromptCleanup promptCleanup = new(db, telegram);
     private readonly AccessRequestService requests = new(db, options);
     private readonly TelegramImageInputs uploads = new(db, options, assets, telegram);
     public Task<bool> HandleAsync(global::Telegram.Bot.Types.Update update, CancellationToken ct) =>
@@ -61,11 +62,24 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             useActivePrompt ? conversation.FindActive(actor) : null;
         // A pending /chat invitation also requires an explicit Reply.
         if (replyId == null && replyPrompt?.Action == "chat") replyPrompt = null;
+        if (explicitImagine && replyPrompt != null && (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow))
+        {
+            // A client may still attach an old reply target to a fresh command.
+            if (replyPrompt.Owner == actor) await promptCleanup.RemoveClosedAsync(actor, ct);
+            replyPrompt = null;
+            replyId = null;
+        }
         if (replyPrompt != null && (command == "" || explicitImagine && replyPrompt.Action is "new" or "edit"))
         {
             if (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow)
             {
-                await telegram.SendTextAsync(actor.ChatId, messageId, replyPrompt.Owner != actor ? Texts.Denied : Texts.PromptExpired, ct);
+                if (replyPrompt.Owner == actor && db.Run(s => s.ChatRequests.Any(x => x.Id == key) ||
+                    s.Jobs.Any(x => x.IdempotencyKey == key) || s.Updates.Any(x => x.Id == key))) return true;
+                var allowed = access.IsAllowed(actor);
+                var feedback = replyPrompt.Owner != actor ? Texts.OtherUserPrompt : Texts.PromptExpired;
+                await telegram.SendPanelAsync(actor, messageId, allowed ? feedback : Texts.Denied,
+                    allowed ? BotPanel.Home : BotPanel.Locked, access.IsOwner(actor.UserId), ct);
+                if (replyPrompt.Owner == actor) await promptCleanup.RemoveOnCancelAsync(replyPrompt, ct);
                 return true;
             }
             command = replyPrompt.Action switch { "chat" => "/chat", "allow" => "/allow", "revoke" => "/revoke", _ => "/imagine" };
@@ -87,6 +101,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         { await ShowRequests(actor, messageId, ct); return true; }
         if (command == "/id")
         {
+            if (MarkCallback(key)) await CloseForNavigationAsync(actor, ct);
             await telegram.SendPanelAsync(actor, messageId, Texts.Identity(actor), BotPanel.Identity, access.IsOwner(actor.UserId), ct); return true;
         }
         if (command is "/allow" or "/revoke" or "/access")
@@ -97,12 +112,21 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 return true;
             }
             var targetUser = replyId != null ? GetReplyUserId(reply) : null;
+            var adminPrompt = replyPrompt ?? conversation.FindActive(actor);
             var response = access.IsOwner(actor.UserId) && command != "/access" && prompt.Length == 0 && replyId != null && targetUser == null
                 ? Texts.ReplyUserUnavailable
                 : access.Manage(actor, command, prompt, key, targetUser);
-            if (command != "/access" && db.Run(s => s.Updates.Any(x => x.Id == key))) conversation.Complete(replyPrompt);
+            if (command != "/access" && response != Texts.AlreadyHandled && adminPrompt?.Owner == actor && adminPrompt.Action == command[1..] &&
+                db.Run(s => s.Updates.Any(x => x.Id == key)))
+            {
+                conversation.Complete(adminPrompt);
+                await promptCleanup.RemoveClosedAsync(actor, ct);
+            }
             if (command == "/access" && actor.IsPrivate && access.IsOwner(actor.UserId))
+            {
+                if (MarkCallback(key)) await CloseForNavigationAsync(actor, ct);
                 await telegram.SendPanelAsync(actor, messageId, response, BotPanel.Access, true, ct);
+            }
             else await telegram.SendTextAsync(actor.ChatId, messageId, response, ct);
             return true;
         }
@@ -122,25 +146,27 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 if (MarkCallback(key)) await Ask(actor, messageId, "chat", null, ct);
                 return true;
             }
-            conversation.ClearPrompts(actor);
             await chats.EnqueueAsync(actor, messageId, prompt, key, ct);
+            await promptCleanup.RemoveClosedAsync(actor, ct);
             return true;
         }
         if (command == "/cancel")
         {
-            if (!MarkCallback(key)) return true;
-            conversation.Cancel(actor);
-            await telegram.SendPanelAsync(actor, messageId, Texts.InputCancelled, BotPanel.Home, access.IsOwner(actor.UserId), ct);
+            await CancelInput(actor, messageId, replyPrompt?.MessageId, key, ct);
             return true;
         }
         if (command == "/reset")
         {
-            if (jobs.Reset(actor, key)) chats?.Reset(actor);
+            if (jobs.Reset(actor, key))
+            {
+                chats?.Reset(actor);
+                await promptCleanup.RemoveClosedAsync(actor, ct);
+            }
             await telegram.SendPanelAsync(actor, messageId, Texts.Reset, BotPanel.Home, access.IsOwner(actor.UserId), ct); return true;
         }
         if (command is "/help" or "/usage")
         {
-            if (command == "/help") conversation.ClearPrompts(actor);
+            if (MarkCallback(key)) await CloseForNavigationAsync(actor, ct);
             await telegram.SendPanelAsync(actor, messageId, command == "/help"
                 ? Texts.Help + (access.IsOwner(actor.UserId) ? Texts.AdminHelp : "") : jobs.Usage(actor),
                 command == "/help" ? BotPanel.Home : BotPanel.Usage, access.IsOwner(actor.UserId), ct); return true;
@@ -205,6 +231,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (result.Accepted)
         {
             if (replyPrompt != null) conversation.Complete(replyPrompt); else conversation.ClearPrompts(actor);
+            await promptCleanup.RemoveClosedAsync(actor, ct);
         }
         var statusMessageId = await telegram.SendTextAsync(actor.ChatId, messageId, result.Text, ct);
         if (result.Accepted && result.JobId != null)
@@ -246,7 +273,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (asset == null) { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
         if (data.StartsWith("ai:r:"))
         {
-            jobs.Reset(actor, key);
+            if (jobs.Reset(actor, key)) await promptCleanup.RemoveClosedAsync(actor, ct);
             await telegram.AnswerCallbackAsync(id, "Сессия картинки закрыта. Для новой картинки напиши /imagine.", ct);
             return true;
         }
@@ -291,8 +318,10 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var text = action == "edit" && uploadKey == null && inputAssetId == null && !HasEditableImage(actor, sourceMessageId)
             ? Texts.UploadFirst + (actor.IsPrivate ? "" : "\n\n" + Texts.ReplyHint(actor)) : Texts.Prompt(action, actor);
         var promptId = await telegram.RequestReplyAsync(actor, replyMessageId, text, ct);
+        var sentAt = DateTimeOffset.UtcNow;
         conversation.Start(new($"{actor.ChatId}:{promptId}", actor, promptId, action, sourceMessageId,
-            DateTimeOffset.UtcNow.AddMinutes(options.DraftMinutes)) { UploadKey = uploadKey, InputAssetId = inputAssetId });
+            sentAt.AddMinutes(options.DraftMinutes)) { UploadKey = uploadKey, InputAssetId = inputAssetId, SentAt = sentAt });
+        await promptCleanup.RemoveClosedAsync(actor, ct);
     }
     private bool HasEditableImage(Actor actor, int? sourceMessageId) => db.Run(s =>
     {
@@ -338,17 +367,17 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             return true;
         }
         if (action == "reset")
-        { if (jobs.Reset(actor, key)) chats?.Reset(actor); await telegram.AnswerCallbackAsync(callbackId, Texts.Reset, ct); return true; }
+        {
+            if (jobs.Reset(actor, key))
+            {
+                chats?.Reset(actor);
+                await promptCleanup.RemoveClosedAsync(actor, ct);
+            }
+            await telegram.AnswerCallbackAsync(callbackId, Texts.Reset, ct); return true;
+        }
         if (action == "cancel")
         {
-            var pending = conversation.FindReply(actor.ChatId, messageId);
-            if (pending == null || pending.Owner != actor || pending.ExpiresAt <= DateTimeOffset.UtcNow)
-            { await telegram.AnswerCallbackAsync(callbackId, Texts.PromptExpired, ct); return true; }
-            if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }
-            conversation.Cancel(actor);
-            await telegram.AnswerCallbackAsync(callbackId, Texts.InputCancelled, ct);
-            // Prompt messages have force_reply=true; update them as plain status rather than changing that field.
-            await telegram.EditStatusAsync(actor.ChatId, messageId, Texts.InputCancelled, ct);
+            await CancelInput(actor, messageId, messageId, key, ct, callbackId);
             return true;
         }
         var panel = action switch { "images" => BotPanel.Images, "usage" => BotPanel.Usage, "access" => BotPanel.Access, "id" => BotPanel.Identity,
@@ -358,10 +387,38 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             BotPanel.Identity => Texts.Identity(actor), BotPanel.Privacy => Texts.Privacy(options.RetentionDays),
             _ => Texts.Help + (access.IsOwner(actor.UserId) ? Texts.AdminHelp : "") };
         if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }
-        if (panel is BotPanel.Home or BotPanel.Images) conversation.ClearPrompts(actor);
+        await CloseForNavigationAsync(actor, ct);
         await telegram.AnswerCallbackAsync(callbackId, "👌", ct);
         await telegram.UpdatePanelAsync(actor, messageId, text, panel, access.IsOwner(actor.UserId), ct);
         return true;
+    }
+    private async Task CloseForNavigationAsync(Actor actor, CancellationToken ct)
+    {
+        conversation.ClearPrompts(actor);
+        await promptCleanup.RemoveClosedAsync(actor, ct);
+    }
+    private async Task CancelInput(Actor actor, int messageId, int? promptMessageId, string key, CancellationToken ct, string? callbackId = null)
+    {
+        if (!MarkCallback(key))
+        {
+            if (callbackId != null) await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct);
+            return;
+        }
+        var (prompt, cancelled) = conversation.Cancel(actor, promptMessageId);
+        try
+        {
+            if (callbackId != null)
+                await telegram.AnswerCallbackAsync(callbackId, cancelled ? "Ввод отменён" : Texts.PromptExpired, ct);
+            if (cancelled)
+                await telegram.SendPanelAsync(actor, messageId, Texts.InputCancelled, BotPanel.Home, access.IsOwner(actor.UserId), ct);
+            else if (callbackId == null)
+                await telegram.SendTextAsync(actor.ChatId, messageId, Texts.PromptExpired, ct);
+        }
+        finally
+        {
+            if (prompt != null) await promptCleanup.RemoveOnCancelAsync(prompt, ct);
+            else if (cancelled) await promptCleanup.RemoveClosedAsync(actor, ct);
+        }
     }
     private async Task RequestAccess(Actor actor, JsonElement user, int messageId, string key, CancellationToken ct)
     {

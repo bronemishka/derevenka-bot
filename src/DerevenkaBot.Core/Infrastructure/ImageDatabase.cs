@@ -65,6 +65,9 @@ public sealed class ImageDatabase(ImageOptions options)
             INSERT OR IGNORE INTO ImageSchema VALUES(5);
             INSERT OR IGNORE INTO ImageSchema VALUES(6);
             INSERT OR IGNORE INTO ImageSchema VALUES(7);
+            CREATE INDEX IF NOT EXISTS IX_ImagePrompts_Removal ON ImagePromptReplies(julianday(json_extract(Payload,'$.ExpiresAt')))
+                WHERE coalesce(json_extract(Payload,'$.Removed'),0)=0;
+            INSERT OR IGNORE INTO ImageSchema VALUES(8);
             CREATE UNIQUE INDEX IF NOT EXISTS IX_ImageAccessRequests_PendingUser ON ImageAccessRequests(json_extract(Payload,'$.Applicant.UserId')) WHERE json_extract(Payload,'$.Status')=0;
             """;
         command.ExecuteNonQuery();
@@ -72,6 +75,34 @@ public sealed class ImageDatabase(ImageOptions options)
     }
     private static readonly string[] Tables = ["ImageSessions", "ImageActiveSessions", "ImageGenerations", "ImageAssets",
         "ImageTelegramMessages", "ImageJobs", "ImageUsage", "ImageDrafts", "ImageUpdates", "ImageAccessGrants", "ImagePromptReplies", "ImageAccessRequests", "ImageChats", "ImageChatRequests", "ImageUploads"];
+
+    // Reserve one closed prompt without loading or rewriting chat history on every cleanup tick.
+    public PromptReply? ClaimClosedPrompt(Actor? actor, string? promptId, DateTimeOffset now)
+    {
+        using var connection = new SqliteConnection(ConnectionString);
+        connection.Open();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            UPDATE ImagePromptReplies SET Payload=json_set(Payload,'$.RetryRemovalAt',$lease)
+            WHERE Id=(
+                SELECT Id FROM ImagePromptReplies
+                WHERE coalesce(json_extract(Payload,'$.Removed'),0)=0
+                  AND coalesce(json_extract(Payload,'$.RemovalUnavailable'),0)=0
+                  AND julianday(json_extract(Payload,'$.ExpiresAt'))<=julianday($now)
+                  AND coalesce(julianday(json_extract(Payload,'$.RetryRemovalAt')),0)<=julianday($now)
+                  AND ($id IS NULL OR Id=$id)
+                  AND ($chat IS NULL OR (json_extract(Payload,'$.Owner.ChatId')=$chat AND json_extract(Payload,'$.Owner.UserId')=$user))
+                  AND ($id IS NOT NULL OR julianday(coalesce(json_extract(Payload,'$.SentAt'),json_extract(Payload,'$.ExpiresAt'))) > julianday($now)-2)
+                ORDER BY julianday(json_extract(Payload,'$.ExpiresAt')) DESC LIMIT 1
+            ) RETURNING Payload
+            """;
+        cmd.Parameters.AddWithValue("$now", now.ToString("O"));
+        cmd.Parameters.AddWithValue("$lease", now.AddMinutes(2).ToString("O"));
+        cmd.Parameters.AddWithValue("$id", (object?)promptId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$chat", (object?)actor?.ChatId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$user", (object?)actor?.UserId ?? DBNull.Value);
+        return cmd.ExecuteScalar() is string json ? JsonSerializer.Deserialize<PromptReply>(json) : null;
+    }
     public T Run<T>(Func<DatabaseState, T> action)
     {
         using var connection = new SqliteConnection(ConnectionString);

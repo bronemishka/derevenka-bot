@@ -111,8 +111,7 @@ public sealed class ImageJobService(ImageDatabase db, ImageOptions options) : II
         if (active != null) active.SessionId = null;
         var draft = s.Drafts.Find(x => x.Id == DatabaseState.ActorKey(actor));
         if (draft != null) s.Drafts[s.Drafts.IndexOf(draft)] = draft with { ExpiresAt = DateTimeOffset.UtcNow };
-        for (var i = 0; i < s.Prompts.Count; i++)
-            if (s.Prompts[i].Owner == actor) s.Prompts[i] = s.Prompts[i] with { ExpiresAt = DateTimeOffset.UtcNow };
+        ImageConversationService.CloseActive(s, actor);
         return true;
     });
     public string Usage(Actor actor) => db.Run(s =>

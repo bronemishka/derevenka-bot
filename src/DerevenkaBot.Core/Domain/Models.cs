@@ -83,6 +83,10 @@ public sealed record PromptReply(string Id, Actor Owner, int MessageId, string A
 {
     public string? UploadKey { get; init; }
     public Guid? InputAssetId { get; init; }
+    public DateTimeOffset? SentAt { get; init; }
+    public DateTimeOffset? RetryRemovalAt { get; init; }
+    public bool Removed { get; init; }
+    public bool RemovalUnavailable { get; init; }
 }
 public sealed class ImageUpload
 {

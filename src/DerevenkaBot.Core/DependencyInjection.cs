@@ -45,6 +45,7 @@ public static class DependencyInjection
         services.AddHostedService<AccessRequestWorker>();
         services.AddHostedService<ChatJobWorker>();
         services.AddHostedService<ImageJobWorker>();
+        services.AddHostedService<PromptCleanupWorker>();
         if (telegram.EnablePolling) services.AddHostedService<TelegramPollingWorker>();
         return services;
     }

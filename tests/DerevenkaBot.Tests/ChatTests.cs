@@ -128,6 +128,23 @@ public sealed class ChatTests : IDisposable
     }
 
     [Fact]
+    public async Task RejectedChatInputKeepsForceReplyAndAcceptedAnswerRemovesItOnce()
+    {
+        options.MaxInputCharacters = 10;
+        await handler.HandleAsync(Update("/chat", 10), default);
+        var prompt = new ImageConversationService(db).FindActive(User)!;
+        await handler.HandleAsync(Update(new string('а', 11), 11, replyId: prompt.MessageId), default);
+        Assert.False(db.Run(s => s.Prompts.Single().Removed));
+        Assert.Equal(prompt, new ImageConversationService(db).FindActive(User));
+        var valid = Update("Привет", 12, replyId: prompt.MessageId);
+        await handler.HandleAsync(valid, default); await handler.HandleAsync(valid, default);
+        Assert.Equal((User.ChatId, prompt.MessageId), Assert.Single(telegram.Deleted));
+        Assert.True(db.Run(s => s.Prompts.Single().Removed));
+        Assert.Single(db.Run(s => s.ChatRequests));
+        Assert.DoesNotContain(telegram.Sent, x => x.Text == Texts.PromptExpired);
+    }
+
+    [Fact]
     public async Task RestartPreservesHistoryAndReplyRouting()
     {
         await DispatchAsync(Update("/chat Меня зовут Маша", 1), default);
@@ -607,6 +624,9 @@ public sealed class ChatTests : IDisposable
         private int nextId = 999;
         public IReadOnlyList<(int Id, string Text)> Sent => sent.ToArray();
         public ConcurrentQueue<Guid> Progress { get; } = new();
+        public ConcurrentQueue<(long ChatId, int MessageId)> Deleted { get; } = new();
+        public Task DeleteStatusAsync(long chatId, int messageId, CancellationToken ct)
+        { Deleted.Enqueue((chatId, messageId)); return Task.CompletedTask; }
         public ConcurrentQueue<string> CallbackTexts { get; } = new();
         public TaskCompletionSource<string> TextDraft { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool FailSend { get; set; }

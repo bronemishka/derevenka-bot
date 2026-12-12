@@ -51,7 +51,9 @@ public static class Texts
     public const string PrivateAccess = "🔐 <b>Разрешения — в личке</b>\nОткрой личный чат со мной и отправь /ai_access.";
     public const string AlreadyHandled = "👌 Эта команда уже выполнена.";
     public const string PromptExpired = "⌛ <b>Это сообщение уже неактуально</b>\nОткрой меню через /start и выбери действие ещё раз.";
+    public const string OtherUserPrompt = "Эту подсказку открыл другой участник. Выбери своё действие в меню.";
     public const string InputCancelled = "↩️ <b>Ввод отменён</b>\nВыбери «Чат» или «Картинки».";
+    public const string RemovePromptManually = "Если Telegram всё ещё предлагает ответить, удали у себя сообщение бота с этой подсказкой.";
     public const string UploadFirst = "📸 <b>Пришли фото</b>\nВ подписи напиши, что изменить. Можно отправить фото без подписи — тогда спрошу отдельно.\n\nОтмена: /cancel.";
     public const string UnexpectedId = "👤 <b>Похоже, это Telegram ID</b>\nЧтобы добавить друга, отправь <code>/ai_allow ID</code> или выбери «Управление доступом» → «Добавить друга».\n<i>Если это описание картинки, укажи его после /imagine.</i>";
     public const string RequestSent = "📨 <b>Заявка сохранена</b>\nПередам её владельцу. Как только он примет решение, сообщу здесь. Отправлять повторно не нужно.";
@@ -125,7 +127,7 @@ public static class Texts
     public static string ReplyHint(Actor actor, bool requireReply = false)
     {
         var hint = requireReply || !actor.IsPrivate
-            ? "Нажми «Ответить» на это сообщение и напиши текст."
+            ? "Ответь на это сообщение."
             : "Напиши следующим сообщением.";
         return actor.IsPrivate ? hint : $"<a href=\"tg://user?id={actor.UserId}\">{hint}</a>";
     }
@@ -135,6 +137,8 @@ public static class Texts
         "new" => "✨ <b>Что нарисовать?</b>\nОпиши сюжет, например «вертикальная открытка с маяком». Можешь приложить фото или альбом и написать в подписи, что изменить.",
         "allow" => "🤝 <b>Кому дать доступ?</b>\nПерешли сообщение человека или напиши его ID. Узнать свой ID можно через /ai_id.",
         "revoke" => "🔐 <b>У кого убрать доступ?</b>\nПерешли сообщение человека или напиши его ID.",
-        _ => "✏️ <b>Что изменить?</b>\nНапример: <i>сделай фон зимним, остальное оставь</i>."
-    }) + "\n\n" + ReplyHint(actor, action == "chat") + "\nОтмена: /cancel.";
+        _ => "✏️ <b>Что изменить?</b>\nНапример, «покрой крыши снегом, а небо оставь как есть»."
+    }) + "\n\n" + ReplyHint(actor, action == "chat")
+        + (action == "chat" ? " Или отправь <code>/chat свой вопрос</code>." : "")
+        + (actor.IsPrivate ? "" : "\n/cancel — отменить ввод.");
 }

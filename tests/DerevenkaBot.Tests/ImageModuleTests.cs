@@ -361,12 +361,127 @@ public sealed class ImageModuleTests : IDisposable
         var oldPrompt = new ImageConversationService(db).FindActive(actor)!;
         await Handler().HandleAsync(Callback("ai:ui:new", actor, 99, 1112), default);
         var newPrompt = new ImageConversationService(db).FindActive(actor)!;
+        Assert.Equal((actor.ChatId, oldPrompt.MessageId), Assert.Single(telegram.Deleted));
         await Handler().HandleAsync(Callback("ai:ui:cancel", actor, oldPrompt.MessageId, 1113), default);
         Assert.Equal(newPrompt.Id, new ImageConversationService(db).FindActive(actor)!.Id);
+        Assert.Empty(telegram.Panels);
+        Assert.Equal((actor.ChatId, oldPrompt.MessageId), Assert.Single(telegram.Deleted));
         await Handler().HandleAsync(Callback("ai:ui:cancel", actor, newPrompt.MessageId, 1114), default);
         Assert.Null(new ImageConversationService(db).FindActive(actor));
+        Assert.Equal(BotPanel.Home, Assert.Single(telegram.Panels));
+        Assert.Equal((actor.ChatId, newPrompt.MessageId), telegram.Deleted.Last());
         Assert.Equal(session, db.Run(s => s.Active.Single().SessionId));
         Assert.Equal(JobStatus.Queued, db.Run(s => s.Jobs.Single().Status));
+    }
+    [Fact]
+    public async Task CancelInReplyToExpiredPromptPreservesNewerPromptAndPhotoDraft()
+    {
+        var prompts = new ImageConversationService(db);
+        prompts.Start(new("old", Alice, 101, "chat", null, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        prompts.Start(new("new", Alice, 102, "edit", null, DateTimeOffset.UtcNow.AddMinutes(15)));
+        var draft = new Draft(DatabaseState.ActorKey(Alice), Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(15));
+        db.Run(s => { s.Drafts.Add(draft); return true; });
+        var cancel = PromptAnswer(Alice, 101, "/cancel", 2100);
+        await Handler().HandleAsync(cancel, default);
+        await Handler().HandleAsync(cancel, default);
+        Assert.Equal((Alice.ChatId, 101), Assert.Single(telegram.Deleted));
+        Assert.Equal(102, prompts.FindActive(Alice)!.MessageId);
+        Assert.Equal(draft, db.Run(s => s.Drafts.Single()));
+        Assert.Empty(db.Run(s => s.Jobs));
+    }
+    [Fact]
+    public async Task AnotherGroupMemberCannotCancelOrDeleteTheInitiatorsPrompt()
+    {
+        await Handler().HandleAsync(Callback("ai:ui:new", Alice, 99, 2101), default);
+        var prompts = new ImageConversationService(db);
+        var prompt = prompts.FindActive(Alice)!;
+        await Handler().HandleAsync(Callback("ai:ui:cancel", Bob, prompt.MessageId, 2102), default);
+        await Handler().HandleAsync(PromptAnswer(Bob, prompt.MessageId, "/cancel", 2103), default);
+        Assert.Empty(telegram.Deleted);
+        Assert.Equal(prompt, prompts.FindActive(Alice));
+    }
+    [Fact]
+    public async Task CancelCommandClosesActiveStepEvenIfTelegramRefusesToDeletePrompt()
+    {
+        var actor = new Actor(1, 1, true);
+        await Handler().HandleAsync(Update("/imagine", 2104, true), default);
+        var prompts = new ImageConversationService(db);
+        var prompt = prompts.FindActive(actor)!;
+        telegram.RejectDeletion = true;
+        await Handler().HandleAsync(Update("/cancel", 2105, true), default);
+        Assert.Null(prompts.FindActive(actor));
+        Assert.Equal((actor.ChatId, prompt.MessageId), Assert.Single(telegram.Deleted));
+        Assert.Equal(Texts.RemovePromptManually, telegram.SentTexts.Last());
+        Assert.Empty(db.Run(s => s.Jobs));
+    }
+    [Theory]
+    [InlineData("/imagine закат")]
+    [InlineData("/start")]
+    [InlineData("/reset")]
+    [InlineData("/usage")]
+    public async Task LeavingOrCompletingAForceReplyDeletesOnlyThatUsersPrompt(string command)
+    {
+        await Handler().HandleAsync(Callback("ai:ui:new", Bob, 82, 2801), default);
+        await Handler().HandleAsync(Update("/imagine", 2802), default);
+        var conversations = new ImageConversationService(db);
+        var prompt = conversations.FindActive(Alice)!;
+        var other = conversations.FindActive(Bob);
+        await Handler().HandleAsync(PromptAnswer(Alice, prompt.MessageId, command, 2803), default);
+        Assert.Equal((Alice.ChatId, prompt.MessageId), Assert.Single(telegram.Deleted));
+        Assert.True(db.Run(s => s.Prompts.Single(p => p.Id == prompt.Id).Removed));
+        Assert.Null(conversations.FindActive(Alice)); Assert.Equal(other, conversations.FindActive(Bob));
+    }
+    [Fact]
+    public async Task ReplayedNavigationCannotCloseANewerForceReply()
+    {
+        var usage = Update("/usage", 2820);
+        await Handler().HandleAsync(usage, default);
+        await Handler().HandleAsync(Update("/imagine", 2821), default);
+        var conversations = new ImageConversationService(db);
+        var invitation = conversations.FindActive(Alice);
+        Assert.NotNull(invitation);
+        await Handler().HandleAsync(usage, default);
+        Assert.Equal(invitation, conversations.FindActive(Alice));
+        Assert.Empty(telegram.Deleted);
+    }
+    [Fact]
+    public async Task ClientReplyingToOldPromptCanStillSendAFreshExplicitImagine()
+    {
+        var prompts = new ImageConversationService(db);
+        prompts.Start(new("old", Alice, 57, "edit", 45, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        await Handler().HandleAsync(PromptAnswer(Alice, 57, "/imagine новый пейзаж", 2804), default);
+        var generation = db.Run(s => s.Generations.Single());
+        Assert.Equal("новый пейзаж", generation.Prompt);
+        Assert.Null(generation.SourceGenerationId);
+        Assert.Equal((Alice.ChatId, 57), Assert.Single(telegram.Deleted));
+    }
+    [Fact]
+    public async Task ExpiredLegacyPromptsAreRemovedAfterRestartAndTransientFailuresAreRetriedSilently()
+    {
+        var prompts = new ImageConversationService(db);
+        prompts.Start(new("expired", Alice, 11, "chat", null, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        prompts.Start(new("active", Alice, 12, "new", null, DateTimeOffset.UtcNow.AddMinutes(2)));
+        prompts.Start(new("too-old", Bob, 13, "chat", null, DateTimeOffset.UtcNow.AddDays(-4)));
+        var cleanup = new PromptCleanup(db, telegram);
+        telegram.DeletionOffline = true;
+        Assert.True(await cleanup.RemoveClosedAsync(null, default));
+        Assert.False(await cleanup.RemoveClosedAsync(null, default));
+        Assert.Empty(telegram.SentTexts);
+        var retry = db.Run(s => s.Prompts.Single(x => x.Id == "expired"));
+        Assert.False(retry.Removed); Assert.True(retry.RetryRemovalAt > DateTimeOffset.UtcNow);
+        var reopened = new ImageDatabase(options);
+        reopened.Run(s =>
+        {
+            var i = s.Prompts.FindIndex(x => x.Id == "expired");
+            s.Prompts[i] = s.Prompts[i] with { RetryRemovalAt = DateTimeOffset.UtcNow.AddSeconds(-1) };
+            return true;
+        });
+        telegram.DeletionOffline = false;
+        var restarted = new PromptCleanup(reopened, telegram);
+        Assert.True(await restarted.RemoveClosedAsync(null, default)); Assert.False(await restarted.RemoveClosedAsync(null, default));
+        Assert.Equal(new[] { (Alice.ChatId, 11), (Alice.ChatId, 11) }, telegram.Deleted);
+        Assert.Equal("active", prompts.FindActive(Alice)!.Id);
+        Assert.Empty(telegram.Panels); Assert.Empty(telegram.SentTexts);
     }
     [Fact]
     public async Task GroupPendingPromptDoesNotCaptureUnrelatedChatter()
@@ -719,6 +834,8 @@ public sealed class ImageModuleTests : IDisposable
         var prompt = db.Run(s => s.Prompts.Single());
         await Handler().HandleAsync(PromptAnswer(Bob, prompt.MessageId, "чужой ответ", 709), default);
         Assert.Empty(db.Run(s => s.Jobs));
+        Assert.Equal(Texts.OtherUserPrompt, telegram.SentTexts.Last());
+        Assert.Equal(BotPanel.Home, telegram.Panels.Last());
         jobs.Reset(Alice, "reset-prompts");
         await Handler().HandleAsync(PromptAnswer(Alice, prompt.MessageId, "старый ответ", 710), default);
         Assert.Equal(Texts.PromptExpired, telegram.SentTexts.Last());
@@ -820,16 +937,25 @@ public sealed class ImageModuleTests : IDisposable
     private sealed class FakeTelegram : ITelegramGateway
     {
         public List<int> Published { get; } = [];
+        public List<(long ChatId, int MessageId)> Deleted { get; } = [];
+        public List<BotPanel> Panels { get; } = [];
         public List<string> SentTexts { get; } = [];
         public List<(int MessageId, string Text)> StatusEdits { get; } = [];
         public List<byte[]> Originals { get; } = [];
         public bool FailPublish { get; set; }
         public bool FailPresentation { get; set; }
+        public bool RejectDeletion { get; set; }
+        public bool DeletionOffline { get; set; }
         public string? CallbackText { get; private set; }
         public byte[] DownloadBytes { get; set; } = [];
         public List<string> Downloaded { get; } = [];
         public Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct)
         { SentTexts.Add(text); return Task.FromResult(99); }
+        public Task<int> SendPanelAsync(Actor actor, int messageId, string text, BotPanel panel, bool isOwner, CancellationToken ct)
+        {
+            Panels.Add(panel);
+            return SendTextAsync(actor.ChatId, messageId, text, ct);
+        }
         public Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct)
         { if (FailPublish) throw new IOException(); var id = 1000 + Published.Count; Published.Add(id); return Task.FromResult(id); }
         public Task<Stream> DownloadAsync(InputFile file, CancellationToken ct)
@@ -847,6 +973,13 @@ public sealed class ImageModuleTests : IDisposable
         }
         public Task EditStatusAsync(long chatId, int messageId, string text, CancellationToken ct)
         { if (FailPresentation) throw new IOException(); StatusEdits.Add((messageId, text)); return Task.CompletedTask; }
+        public Task DeleteStatusAsync(long chatId, int messageId, CancellationToken ct)
+        {
+            Deleted.Add((chatId, messageId));
+            if (DeletionOffline) throw new HttpRequestException("offline");
+            if (RejectDeletion) throw new global::Telegram.Bot.Exceptions.ApiRequestException("Message can't be deleted", 400);
+            return Task.CompletedTask;
+        }
         public Task ShowGeneratingAsync(long chatId, CancellationToken ct)
         { if (FailPresentation) throw new IOException(); return Task.CompletedTask; }
     }
