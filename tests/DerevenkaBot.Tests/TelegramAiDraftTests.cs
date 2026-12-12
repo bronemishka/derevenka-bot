@@ -10,14 +10,23 @@ namespace DerevenkaBot.Tests;
 public sealed class TelegramAiDraftTests
 {
     [Fact]
-    public async Task ChatDraftStreamsEscapedTextAndPersistsFinalRichReply()
+    public async Task ChatDraftAndFinalReplyRenderMarkdownAndEscapeRawHtml()
     {
+        const string markdown = "## Ответ\n\nТекст **жирный** и *курсив* <b>&\nПродолжение\n\n- `код`\n- [ссылка](https://example.com)\n\n```cs\nList<int> items = [];\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
         var calls = 0;
         using var http = new HttpClient(new Stub(async request =>
         {
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             var root = body.RootElement;
-            Assert.Equal("<p>Текст &lt;b&gt;&amp;<br>Продолжение</p>", root.GetProperty("rich_message").GetProperty("html").GetString());
+            var html = root.GetProperty("rich_message").GetProperty("html").GetString();
+            Assert.Contains("<h2>Ответ</h2>", html);
+            Assert.Contains("<strong>жирный</strong> и <em>курсив</em> &lt;b&gt;&amp;<br>Продолжение", html);
+            Assert.Contains("<ul>", html);
+            Assert.Contains("<li><code>код</code></li>", html);
+            Assert.Contains("<a href=\"https://example.com\">ссылка</a>", html);
+            Assert.Contains("<pre><code class=\"language-cs\">List&lt;int&gt;", html);
+            Assert.Contains("<table>", html);
+            Assert.Contains("<td>2</td>", html);
             calls++;
             if (calls == 1)
             {
@@ -29,9 +38,62 @@ public sealed class TelegramAiDraftTests
             return new(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":99,\"date\":0,\"chat\":{\"id\":1,\"type\":\"private\"}}}") };
         }));
         var gateway = Gateway(http);
-        await gateway.ShowChatProgressAsync(new(1, 1, true), Guid.NewGuid(), default, "Текст <b>&\nПродолжение");
-        Assert.Equal(99, await gateway.SendChatAnswerAsync(new(1, 1, true), 42, "Текст &lt;b&gt;&amp;\nПродолжение", default));
+        await gateway.ShowChatProgressAsync(new(1, 1, true), Guid.NewGuid(), default, markdown);
+        Assert.Equal(99, await gateway.SendChatAnswerAsync(new(1, 1, true), 42, markdown, default));
         Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task GroupReplyTriesRichFormattingAndFallsBackToEscapedText()
+    {
+        const string markdown = "**Ответ** <b> ![картинка](https://example.com/image.png) [ссылка](tg://user?id=42)";
+        var calls = 0;
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            if (++calls == 1)
+            {
+                Assert.EndsWith("/sendRichMessage", request.RequestUri!.AbsolutePath);
+                var html = body.RootElement.GetProperty("rich_message").GetProperty("html").GetString();
+                Assert.Equal("<p><strong>Ответ</strong> &lt;b&gt; картинка ссылка</p>", html);
+                return new(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent("{\"ok\":false,\"error_code\":404,\"description\":\"Not Found\"}")
+                };
+            }
+
+            Assert.EndsWith("/sendMessage", request.RequestUri!.AbsolutePath);
+            Assert.Contains("&lt;b&gt;", body.RootElement.GetProperty("text").GetString());
+            Assert.Equal(42, body.RootElement.GetProperty("reply_parameters").GetProperty("message_id").GetInt32());
+            return new(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":99,\"date\":0,\"chat\":{\"id\":-100,\"type\":\"group\"}}}") };
+        }));
+
+        Assert.Equal(99, await Gateway(http, false).SendChatAnswerAsync(new(-100, 1, false), 42, markdown, default));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task IncompleteMarkdownKeepsStreamingWithTheSameDraftId()
+    {
+        var ids = new List<long>();
+        var previews = new List<string>();
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            Assert.EndsWith("/sendRichMessageDraft", request.RequestUri!.AbsolutePath);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            ids.Add(body.RootElement.GetProperty("draft_id").GetInt64());
+            previews.Add(body.RootElement.GetProperty("rich_message").GetProperty("html").GetString()!);
+            return Success();
+        }));
+        var gateway = Gateway(http);
+        var actor = new Actor(1, 1, true);
+        var draftId = Guid.NewGuid();
+        await gateway.ShowChatProgressAsync(actor, draftId, default, "**от");
+        await gateway.ShowChatProgressAsync(actor, draftId, default, "**ответ**\n\n```cs\nvar item = ");
+        Assert.Equal(ids[0], ids[1]);
+        Assert.Contains("**от", previews[0]);
+        Assert.Contains("<strong>ответ</strong>", previews[1]);
+        Assert.Contains("</code></pre>", previews[1]);
     }
 
     [Fact]

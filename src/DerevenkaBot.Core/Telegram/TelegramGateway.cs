@@ -78,10 +78,7 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
                 var draftId = BinaryPrimitives.ReadInt64LittleEndian(draft.ToByteArray()) & long.MaxValue;
                 try
                 {
-                    await client.SendRichMessageDraft(actor.ChatId, draftId == 0 ? 1 : draftId,
-                        new InputRichMessage { Html = string.IsNullOrEmpty(text)
-                            ? "<tg-thinking>💬 Думаю над ответом…</tg-thinking>" : ChatHtml(Preview(text)) },
-                        canStop: false, keepOnStop: false, cancellationToken: ct);
+                    await SendChatDraftAsync(actor.ChatId, draftId == 0 ? 1 : draftId, text, ct);
                     return;
                 }
                 catch (ApiRequestException ex) when (ex.ErrorCode is 400 or 404)
@@ -93,14 +90,42 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         { progressBackoff[actor.ChatId] = DateTimeOffset.UtcNow.AddSeconds(Math.Max(1, ex.Parameters?.RetryAfter ?? 30)); }
     }
 
-    public async Task<int> SendChatAnswerAsync(Actor actor, int messageId, string escapedText, CancellationToken ct) =>
-        settings.UseAiDrafts && actor.IsPrivate && !unsupportedDraftChats.ContainsKey(actor.ChatId)
-            ? (await client.SendRichMessage(actor.ChatId,
-                new InputRichMessage { Html = "<p>" + escapedText.Replace("\n", "<br>") + "</p>" },
-                replyParameters: Reply(messageId), cancellationToken: ct)).Id
-            : await SendTextAsync(actor.ChatId, messageId, escapedText, ct);
+    public async Task<int> SendChatAnswerAsync(Actor actor, int messageId, string markdown, CancellationToken ct)
+    {
+        try
+        {
+            return (await client.SendRichMessage(actor.ChatId, new InputRichMessage { Html = ChatHtml(markdown) },
+                replyParameters: Reply(messageId), cancellationToken: ct)).Id;
+        }
+        catch (ApiRequestException ex) when (ex.ErrorCode is 400 or 404)
+        {
+            return await SendTextAsync(actor.ChatId, messageId, Texts.Escape(markdown), ct);
+        }
+    }
 
-    private static string ChatHtml(string text) => "<p>" + Texts.Escape(text).Replace("\n", "<br>") + "</p>";
+    private async Task SendChatDraftAsync(long chatId, long draftId, string? text, CancellationToken ct)
+    {
+        var preview = string.IsNullOrWhiteSpace(text) ? null : Preview(text);
+        var html = preview is null ? "<tg-thinking>💬 Думаю над ответом…</tg-thinking>" : ChatHtml(preview);
+        try
+        {
+            await client.SendRichMessageDraft(chatId, draftId, new InputRichMessage { Html = html },
+                canStop: false, keepOnStop: false, cancellationToken: ct);
+        }
+        catch (ApiRequestException ex) when (preview is not null && ex.ErrorCode == 400)
+        {
+            await client.SendRichMessageDraft(chatId, draftId, new InputRichMessage { Html = PlainChatHtml(preview) },
+                canStop: false, keepOnStop: false, cancellationToken: ct);
+        }
+    }
+
+    private static string ChatHtml(string markdown)
+    {
+        var html = ChatMarkdown.ToRichHtml(markdown);
+        return string.IsNullOrWhiteSpace(html) ? PlainChatHtml(markdown) : html;
+    }
+
+    private static string PlainChatHtml(string text) => "<p>" + Texts.Escape(text).Replace("\n", "<br>") + "</p>";
     private static string Preview(string text)
     {
         if (text.Length <= 3500) return text;

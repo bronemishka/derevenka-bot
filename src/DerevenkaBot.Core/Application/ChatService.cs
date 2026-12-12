@@ -162,11 +162,13 @@ public sealed class ChatService(ImageDatabase db, ImageOptions images, ChatOptio
     private static IEnumerable<string> Chunks(string answer)
     {
         var chunk = new StringBuilder();
+        var escapedLength = 0;
         foreach (var rune in answer.EnumerateRunes())
         {
-            var escaped = Texts.Escape(rune.ToString());
-            if (chunk.Length + escaped.Length > 3500) { yield return chunk.ToString(); chunk.Clear(); }
-            chunk.Append(escaped);
+            var text = rune.ToString();
+            var length = Texts.Escape(text).Length;
+            if (escapedLength + length > 3500) { yield return chunk.ToString(); chunk.Clear(); escapedLength = 0; }
+            chunk.Append(text); escapedLength += length;
         }
         if (chunk.Length > 0) yield return chunk.ToString();
     }
