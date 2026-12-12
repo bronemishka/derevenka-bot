@@ -544,10 +544,21 @@ public sealed class ImageModuleTests : IDisposable
             Assert.Empty(db.Run(s => s.Usage));
             await Handler().HandleAsync(Update("/ai_imagine собери три фото", 124), default);
         }
+        db.Run(s =>
+        {
+            var upload = s.Uploads.Single();
+            var job = s.Jobs.Single();
+            Assert.Equal(upload.ExpiresAt.AddMinutes(-options.DraftMinutes).AddSeconds(3), upload.ReadyAt);
+            Assert.Equal(upload.ReadyAt, job.NextAttemptAt);
+            // Hold the window open for the worker assertion even when the test runner is paused.
+            job.NextAttemptAt = DateTimeOffset.UtcNow.AddHours(1);
+            return true;
+        });
         Assert.False(await Worker().ProcessOneAsync(default));
         db.Migrate();
         await Handler().HandleAsync(Media(Alice, 122, "second", group: "trip"), default);
         await Handler().HandleAsync(third, default);
+        Assert.True(db.Run(s => s.Jobs.Single().NextAttemptAt == s.Uploads.Single().ReadyAt));
         Assert.Empty(telegram.Downloaded);
         var model = new RecordingProvider(provider);
         FinishAlbumWindow();
