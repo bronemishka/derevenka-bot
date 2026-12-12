@@ -9,6 +9,7 @@ public sealed class ImageOptions
     public string HighQualityModel { get; set; } = "gpt-image-2.6-sunburst";
     public string DefaultQuality { get; set; } = "medium";
     public string DefaultSize { get; set; } = "auto";
+    public string Moderation { get; set; } = "low";
     public string? Complexity { get; set; }
     public string StoragePath { get; set; } = "./data/image-generation";
     public int RetentionDays { get; set; } = 30;
@@ -66,6 +67,8 @@ public sealed class ImageOptions
             throw new InvalidOperationException("Проверьте модель и качество ImageGeneration.");
         if (DefaultSize is not ("auto" or "1024x1024" or "1536x1024" or "1024x1536"))
             throw new InvalidOperationException("Для ImageGeneration:DefaultSize укажите auto, 1024x1024, 1536x1024 или 1024x1536.");
+        if (Moderation is not ("auto" or "low"))
+            throw new InvalidOperationException("Для ImageGeneration:Moderation укажите low или auto.");
         _ = TimeZoneInfo.FindSystemTimeZoneById(CounterTimeZone);
         if (!UseFakeProvider && string.IsNullOrWhiteSpace(ApiKey))
             throw new InvalidOperationException("Для OpenAI укажите ImageGeneration:ApiKey или OPENAI_API_KEY.");

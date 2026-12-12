@@ -6,6 +6,17 @@ namespace DerevenkaBot.Tests;
 public sealed class ImageOptionsTests
 {
     [Fact]
+    public void ModerationDefaultsToLowAndAcceptsOnlyTheTwoApiModes()
+    {
+        var options = new ImageOptions();
+        Assert.Equal("low", options.Moderation);
+        options.Moderation = "auto";
+        options.Validate();
+        options.Moderation = "off";
+        Assert.Contains("ImageGeneration:Moderation", Assert.Throws<InvalidOperationException>(options.Validate).Message);
+    }
+
+    [Fact]
     public void SizeDefaultsToAutoAndExistingFixedSizesRemainValid()
     {
         var options = new ImageOptions();

@@ -25,6 +25,7 @@ public sealed class OpenAiAdapterTests
             Assert.Equal("измени только фон", body.RootElement.GetProperty("prompt").GetString());
             Assert.Equal(size, body.RootElement.GetProperty("size").GetString());
             Assert.Equal("hash", body.RootElement.GetProperty("safety_identifier").GetString());
+            Assert.Equal("low", body.RootElement.GetProperty("moderation").GetString());
             return new(HttpStatusCode.OK) { Content = new StringContent("""
                 {"data":[{"b64_json":"AQID"}],"usage":{"input_tokens_details":{"text_tokens":100,"image_tokens":200},"output_tokens":300}}
                 """) };
@@ -48,6 +49,8 @@ public sealed class OpenAiAdapterTests
             Assert.Equal("измени только фон", await prompt.ReadAsStringAsync());
             var sizeField = form.Single(x => x.Headers.ContentDisposition!.Name!.Trim('"') == "size");
             Assert.Equal(size, await sizeField.ReadAsStringAsync());
+            var moderation = form.Single(x => x.Headers.ContentDisposition!.Name!.Trim('"') == "moderation");
+            Assert.Equal("low", await moderation.ReadAsStringAsync());
             return new(HttpStatusCode.OK) { Content = new StringContent("{\"data\":[{\"b64_json\":\"AQID\"}]}") };
         });
         await new OpenAiImageProvider(http, new() { ApiKey = "fake" }).EditAsync(Request(true) with { Size = size }, default);
@@ -65,6 +68,18 @@ public sealed class OpenAiAdapterTests
         Assert.Equal(retry, error.Retryable); Assert.Equal(unknown, error.Uncertain);
         Assert.DoesNotContain("secret", error.Message);
     }
+    [Fact]
+    public async Task ConfiguredStandardModerationUsesAuto()
+    {
+        using var http = Client(async request =>
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("auto", json.RootElement.GetProperty("moderation").GetString());
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"data":[{"b64_json":"AQID"}]}""") };
+        });
+        await new OpenAiImageProvider(http, new() { Moderation = "auto" }).GenerateAsync(Request(), default);
+    }
+
     [Fact]
     public async Task NetworkDisconnectIsUncertainAndNeverRetriedByAdapter()
     {
