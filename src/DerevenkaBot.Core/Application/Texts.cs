@@ -38,7 +38,7 @@ public static class Texts
     public const string InvalidFile = "📎 <b>Не получилось прочитать файл</b>\nПришли один PNG, JPEG или WebP. Альбомы пока не поддерживаются. Для лучшего качества отправляй изображение как файл.";
     public const string Failure = "😕 <b>Не получилось создать картинку</b>\nПопробуй изменить описание. Статистика запросов доступна через /usage.";
     public const string Unknown = "📡 <b>Сервис не вернул ответ</b>\nЗапрос мог выполниться, поэтому автоматически повторять его не буду. Учёт расходов доступен через /usage.";
-    public const string Ready = "✨ <b>Готово!</b>\nОтветь на картинку с новой инструкцией или нажми <b>«Продолжить»</b>.\n<i>«Оригинал» — файл без сжатия Telegram.</i>";
+    public const string Ready = "✨ <b>Картинка готова</b>";
     public const string Delivered = "✅ <b>Картинка отправлена</b>\nОна в сообщении ниже.";
     public const string Publishing = "📤 <b>Картинка готова — отправляю…</b>";
     public const string OwnerRequired = "🔐 <b>Это команда владельца</b>\nВыдавать и отзывать доступ может только владелец. Сверь свой UserId из /ai_id с <code>ImageGeneration.OwnerUserId</code> в настройках и перезапусти бота после изменения.";
@@ -91,6 +91,16 @@ public static class Texts
         <p><b>Создать картинку</b> — напиши, что нарисовать.<br><b>Изменить фото</b> — пришли фото или измени последнюю картинку.</p>
         <p>Для изменения готовой картинки можно ответить на неё и написать, что поменять.</p>
         """;
+    public static string ImagesMenu(ImageOptions options)
+    {
+        var hint = options switch
+        {
+            { UseFakeProvider: true } => "Включён тестовый режим. Бот пришлёт зелёную картинку-образец.",
+            { DefaultSize: "auto" } => "ИИ подберёт размер по описанию. Можно попросить, например, широкую панораму или вертикальную открытку.",
+            _ => $"Размер оригинала по настройкам бота — {Escape(options.DefaultSize.Replace("x", " × "))} пикс."
+        };
+        return ImagesHelp + "\n<footer>" + hint + "</footer>";
+    }
     public const string AdminHelp = """
 
         <details><summary>🔑 Управление доступом</summary>

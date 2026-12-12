@@ -217,7 +217,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (data.StartsWith("ai:r:"))
         {
             jobs.Reset(actor, key);
-            await telegram.AnswerCallbackAsync(id, Texts.Reset, ct);
+            await telegram.AnswerCallbackAsync(id, "Сессия картинки закрыта. Для новой картинки напиши /imagine.", ct);
             return true;
         }
         if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(id, Texts.AlreadyHandled, ct); return true; }
@@ -313,7 +313,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var panel = action switch { "images" => BotPanel.Images, "usage" => BotPanel.Usage, "access" => BotPanel.Access, "id" => BotPanel.Identity,
             "privacy" => BotPanel.Privacy, _ => BotPanel.Home };
         var text = panel switch {
-            BotPanel.Images => Texts.ImagesHelp, BotPanel.Usage => jobs.Usage(actor), BotPanel.Access => access.Manage(actor, "/access", "", key),
+            BotPanel.Images => Texts.ImagesMenu(options), BotPanel.Usage => jobs.Usage(actor), BotPanel.Access => access.Manage(actor, "/access", "", key),
             BotPanel.Identity => Texts.Identity(actor), BotPanel.Privacy => Texts.Privacy(options.RetentionDays),
             _ => Texts.Help + (access.IsOwner(actor.UserId) ? Texts.AdminHelp : "") };
         if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }

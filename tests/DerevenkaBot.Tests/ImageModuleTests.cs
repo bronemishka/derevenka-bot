@@ -99,9 +99,12 @@ public sealed class ImageModuleTests : IDisposable
     [Fact]
     public async Task RestartRestoresQueueAndFiles()
     {
+        options.DefaultSize = "1536x1024";
         await Enqueue("persistent");
+        options.DefaultSize = "auto";
         var restored = new ImageDatabase(options); restored.Migrate();
         Assert.Single(restored.Run(s => s.Jobs));
+        Assert.Equal("1536x1024", restored.Run(s => s.Generations.Single().Size));
         await Complete();
         var assetId = restored.Run(s => s.Generations.Single().ResultAssetId!.Value);
         await using var stream = await new LocalAssetStore(options, restored).OpenReadAsync(assetId, default);
@@ -423,13 +426,15 @@ public sealed class ImageModuleTests : IDisposable
         await Enqueue("old"); await Complete();
         var session = db.Run(s => s.Active.Single().SessionId);
         var calls = provider.Calls;
-        await Handler().HandleAsync(Callback("ai:ui:new", Alice, 1000, 700), default);
+        await Handler().HandleAsync(Callback("ai:ui:new", Alice, telegram.Published[0], 700), default);
         Assert.Equal(calls, provider.Calls);
         Assert.Single(db.Run(s => s.Jobs));
+        Assert.Equal(session, db.Run(s => s.Active.Single().SessionId));
         var prompt = db.Run(s => s.Prompts.Single());
         await Handler().HandleAsync(PromptAnswer(Alice, prompt.MessageId, "совсем другая картинка", 701), default);
         Assert.Equal(2, db.Run(s => s.Jobs.Count));
         Assert.Empty(db.Run(s => s.Generations.Last().InputAssets));
+        Assert.Equal("auto", db.Run(s => s.Generations.Last().Size));
         Assert.NotEqual(session, db.Run(s => s.Active.Single().SessionId));
     }
     [Fact]

@@ -6,6 +6,21 @@ namespace DerevenkaBot.Tests;
 public sealed class ImageOptionsTests
 {
     [Fact]
+    public void SizeDefaultsToAutoAndExistingFixedSizesRemainValid()
+    {
+        var options = new ImageOptions();
+        Assert.Equal("auto", options.DefaultSize);
+        options.Validate();
+        foreach (var size in new[] { "1024x1024", "1536x1024", "1024x1536" })
+        {
+            options.DefaultSize = size;
+            options.Validate();
+        }
+        options.DefaultSize = "wide";
+        Assert.Contains("DefaultSize", Assert.Throws<InvalidOperationException>(options.Validate).Message);
+    }
+
+    [Fact]
     public void InvalidImageCountFromConfigurationIdentifiesPropertyValueAndRange()
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

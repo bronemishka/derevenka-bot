@@ -24,23 +24,27 @@ public sealed class TelegramGatewayTests
         var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
         Assert.Equal(17, await gateway.SendTextAsync(1, 42, "Привет", default));
     }
-    [Fact]
-    public async Task SdkPublishesPhotoWithCompactResetCallback()
+    [Theory]
+    [InlineData(1536, 864, 3, false)]
+    [InlineData(1440, 2560, 11 * 1024 * 1024, true)]
+    public async Task ResultShowsOriginalDimensionsAndOffersActionsForItsMediaType(int width, int height, long size, bool document)
     {
         var node = Guid.NewGuid();
         using var http = new HttpClient(new Stub(async request =>
         {
-            Assert.EndsWith("/sendPhoto", request.RequestUri!.AbsolutePath);
+            Assert.EndsWith(document ? "/sendDocument" : "/sendPhoto", request.RequestUri!.AbsolutePath);
             var body = await request.Content!.ReadAsStringAsync();
-            Assert.Contains("ai:r:" + node.ToString("N"), body);
+            Assert.Contains($"{width} × {height}", body);
+            Assert.Contains("ai:ui:new", body);
             Assert.Contains("ai:c:" + node.ToString("N"), body);
-            Assert.Contains("ai:o:" + node.ToString("N"), body);
+            if (document) Assert.DoesNotContain("ai:o:", body);
+            else Assert.Contains("ai:o:" + node.ToString("N"), body);
             Assert.Contains("primary", body);
             return Success();
         }));
         var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
         await gateway.PublishAsync(new() { GenerationId = node, Actor = new(1, 1, true) },
-            new(Guid.NewGuid(), "image/png", 3, "hash", 512, 512, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1)),
+            new(Guid.NewGuid(), "image/png", size, "hash", width, height, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1)),
             new MemoryStream([1, 2, 3]), default);
     }
     [Fact]
@@ -68,21 +72,27 @@ public sealed class TelegramGatewayTests
         Assert.Contains("ai:ui:access", sent[0].GetProperty("reply_markup").GetRawText());
         Assert.DoesNotContain("ai:ui:access", sent[1].GetProperty("reply_markup").GetRawText());
     }
-    [Fact]
-    public async Task ImagesPanelOffersCreationEditingAndReturnToMainMenu()
+    [Theory]
+    [InlineData(false, "auto", "ИИ подберёт размер")]
+    [InlineData(false, "1024x1536", "1024 × 1536")]
+    [InlineData(true, "auto", "тестовый режим")]
+    public async Task ImagesPanelShowsCurrentSizingModeAndOffersCreationEditingAndReturn(bool fake, string size, string hint)
     {
         using var http = new HttpClient(new Stub(async request =>
         {
             Assert.EndsWith("/sendRichMessage", request.RequestUri!.AbsolutePath);
             using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var html = json.RootElement.GetProperty("rich_message").GetProperty("html").GetString();
+            Assert.Contains(hint, WebUtility.HtmlDecode(html));
             var rows = json.RootElement.GetProperty("reply_markup").GetProperty("inline_keyboard");
             Assert.Equal("ai:ui:new", rows[0][0].GetProperty("callback_data").GetString());
             Assert.Equal("ai:ui:edit", rows[0][1].GetProperty("callback_data").GetString());
             Assert.Equal("ai:ui:help", rows[1][0].GetProperty("callback_data").GetString());
             return Success();
         }));
-        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
-        await gateway.SendPanelAsync(new(1, 1, true), 10, Texts.ImagesHelp, BotPanel.Images, false, default);
+        var images = new ImageOptions { UseFakeProvider = fake, DefaultSize = size };
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), images);
+        await gateway.SendPanelAsync(new(1, 1, true), 10, Texts.ImagesMenu(images), BotPanel.Images, false, default);
     }
     [Fact]
     public async Task IdentityPanelUsesCopyButtonsAndForceReplyTargetsInitiator()

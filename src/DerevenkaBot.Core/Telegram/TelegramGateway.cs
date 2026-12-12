@@ -218,13 +218,17 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         var document = asset.SizeBytes > 10 * 1024 * 1024 || asset.Width + asset.Height > 10000 ||
             Math.Max(asset.Width, asset.Height) > 20 * Math.Min(asset.Width, asset.Height);
         var generationId = job.GenerationId.ToString("N");
-        var markup = new InlineKeyboardMarkup(new[] {
-            new[] { Button("✏️ Продолжить", "ai:c:" + generationId, KeyboardButtonStyle.Primary), Button("📎 Оригинал", "ai:o:" + generationId) },
-            new[] { Button("🆕 Новая сессия", "ai:r:" + generationId) } });
+        List<InlineKeyboardButton[]> actions =
+        [
+            [Button("✏️ Изменить", "ai:c:" + generationId, KeyboardButtonStyle.Primary), Button("✨ Новая картинка", "ai:ui:new")]
+        ];
+        if (!document) actions.Add([Button("📎 Скачать PNG", "ai:o:" + generationId)]);
+        var markup = new InlineKeyboardMarkup(actions);
+        var caption = $"{Texts.Ready}\nОригинал PNG · {asset.Width} × {asset.Height} пикс.";
         var file = TelegramInputFile.FromStream(stream, "image.png");
         var message = document
-            ? await client.SendDocument(job.Actor.ChatId, file, caption: Texts.Ready, parseMode: ParseMode.Html, replyParameters: Reply(job.MessageId), replyMarkup: markup, cancellationToken: ct)
-            : await client.SendPhoto(job.Actor.ChatId, file, caption: Texts.Ready, parseMode: ParseMode.Html, replyParameters: Reply(job.MessageId), replyMarkup: markup, cancellationToken: ct);
+            ? await client.SendDocument(job.Actor.ChatId, file, caption: caption, parseMode: ParseMode.Html, replyParameters: Reply(job.MessageId), replyMarkup: markup, cancellationToken: ct)
+            : await client.SendPhoto(job.Actor.ChatId, file, caption: caption, parseMode: ParseMode.Html, replyParameters: Reply(job.MessageId), replyMarkup: markup, cancellationToken: ct);
         return message.Id;
     }
     public async Task<Stream> DownloadAsync(DomainInputFile file, CancellationToken ct)

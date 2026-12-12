@@ -68,7 +68,7 @@ public sealed class ChatTests : IDisposable
         var actor = new Actor(isPrivate ? 1 : -100, 1, isPrivate);
         await handler.HandleAsync(Update("/chat", 1, actor), default);
         await handler.HandleAsync(Callback("images", actor, 2), default);
-        Assert.Equal(Texts.ImagesHelp, telegram.Sent.Last().Text);
+        Assert.Equal(Texts.ImagesMenu(images), telegram.Sent.Last().Text);
         Assert.Null(new ImageConversationService(db).FindActive(actor));
         Assert.Empty(provider.Calls); Assert.Empty(db.Run(s => s.ChatRequests));
         await handler.HandleAsync(Callback("new", actor, 3), default);

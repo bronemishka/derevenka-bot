@@ -8,7 +8,7 @@ public sealed class ImageOptions
     public string DefaultModel { get; set; } = "gpt-image-2.6-flare";
     public string HighQualityModel { get; set; } = "gpt-image-2.6-sunburst";
     public string DefaultQuality { get; set; } = "medium";
-    public string DefaultSize { get; set; } = "1024x1024";
+    public string DefaultSize { get; set; } = "auto";
     public string? Complexity { get; set; }
     public string StoragePath { get; set; } = "./data/image-generation";
     public int RetentionDays { get; set; } = 30;
@@ -61,9 +61,10 @@ public sealed class ImageOptions
             MaxPendingJobs < 1 || UserDailyBudgetUsd <= 0 || BotDailyBudgetUsd <= 0 || BotMonthlyBudgetUsd <= 0))
             throw new InvalidOperationException("Некорректные квоты ImageGeneration. Отключите LimitsEnabled для работы без ограничений.");
         if (string.IsNullOrWhiteSpace(DefaultModel) ||
-            !new[] { "low", "medium", "high", "xhigh", "max" }.Contains(DefaultQuality) ||
-            !new[] { "1024x1024", "1536x1024", "1024x1536" }.Contains(DefaultSize))
-            throw new InvalidOperationException("Проверьте модель, качество и размер ImageGeneration.");
+            !new[] { "low", "medium", "high", "xhigh", "max" }.Contains(DefaultQuality))
+            throw new InvalidOperationException("Проверьте модель и качество ImageGeneration.");
+        if (DefaultSize is not ("auto" or "1024x1024" or "1536x1024" or "1024x1536"))
+            throw new InvalidOperationException("Для ImageGeneration:DefaultSize укажите auto, 1024x1024, 1536x1024 или 1024x1536.");
         _ = TimeZoneInfo.FindSystemTimeZoneById(CounterTimeZone);
         if (!UseFakeProvider && string.IsNullOrWhiteSpace(ApiKey))
             throw new InvalidOperationException("Для OpenAI укажите ImageGeneration:ApiKey или OPENAI_API_KEY.");
