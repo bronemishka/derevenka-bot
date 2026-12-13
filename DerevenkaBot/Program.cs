@@ -23,6 +23,20 @@ if (args.Contains("--migrate", StringComparer.Ordinal))
     new ImageDatabase(options).Migrate();
     Console.WriteLine("SQLite: миграции применены."); return;
 }
+if (args.Contains("--sync-access-profiles", StringComparer.Ordinal))
+{
+    if (string.IsNullOrWhiteSpace(telegram.Token))
+    { Console.WriteLine("Для обновления профилей укажите Telegram:Token."); Environment.ExitCode = 1; return; }
+    builder.Services.AddTelegramAccessProfiles(options, telegram);
+    using var syncHost = builder.Build();
+    syncHost.Services.GetRequiredService<ImageDatabase>().Migrate();
+    var result = await syncHost.Services.GetRequiredService<TelegramAccessProfiles>().RefreshAsync(CancellationToken.None);
+    Console.WriteLine($"Личных разрешений {result.Total}. Известных профилей {result.Known}, с @username {result.Handles}. " +
+        $"Получено из Telegram сейчас: {result.Fetched}.");
+    if (result.RetryAfter is { } retry)
+    { Console.WriteLine($"Следующая попытка через {Math.Ceiling(retry.TotalSeconds)} с."); Environment.ExitCode = 2; }
+    return;
+}
 if (!options.Enabled || !options.UseFakeProvider && string.IsNullOrWhiteSpace(options.ApiKey))
 {
     Console.WriteLine("Модуль изображений отключён: Enabled=false или отсутствует OPENAI_API_KEY."); return;

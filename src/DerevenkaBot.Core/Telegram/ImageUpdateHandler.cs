@@ -7,7 +7,8 @@ namespace DerevenkaBot.Core.Telegram;
 
 // Public integration entry point: existing hosts can route their raw Update here without running polling.
 public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot, ImageDatabase db,
-    ImageJobService jobs, IImageAssetStore assets, ITelegramGateway telegram, ChatService? chats = null)
+    ImageJobService jobs, IImageAssetStore assets, ITelegramGateway telegram, ChatService? chats = null,
+    TelegramAccessProfiles? profileSync = null)
 {
     private readonly ImageAccessService access = new(db, options);
     private readonly ImageConversationService conversation = new(db);
@@ -124,6 +125,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             var response = access.IsOwner(actor.UserId) && command != "/access" && prompt.Length == 0 && replyId != null && targetUser == null
                 ? Texts.ReplyUserUnavailable
                 : access.Manage(actor, command, prompt, key, targetUser?.UserId, forwardedTarget ?? targetUser);
+            if (access.IsOwner(actor.UserId) && (command == "/allow" || command == "/access" && actor.IsPrivate))
+                profileSync?.RequestRefresh();
             if (command != "/access" && response != Texts.AlreadyHandled && adminPrompt?.Owner == actor && adminPrompt.Action == command[1..] &&
                 db.Run(s => s.Updates.Any(x => x.Id == key)))
             {
@@ -295,6 +298,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             if (parts.Length != 4 || parts[2] is not ("y" or "n") || !Guid.TryParseExact(parts[3], "N", out var requestId))
             { await telegram.AnswerCallbackAsync(id, Texts.RequestNotFound, ct); return true; }
             var decision = requests.Decide(actor, requestId, parts[2] == "y");
+            if (decision.Changed && decision.Request?.Status == AccessRequestStatus.Approved) profileSync?.RequestRefresh();
             await telegram.AnswerCallbackAsync(id, decision.Text, ct);
             if (decision.Request != null)
                 await telegram.UpdateAccessReviewAsync(actor.ChatId, messageId, decision.Request, ct);
@@ -456,6 +460,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         }
         var panel = action switch { "images" => BotPanel.Images, "usage" => BotPanel.Usage, "access" => BotPanel.Access, "id" => BotPanel.Identity,
             "privacy" => BotPanel.Privacy, _ => BotPanel.Home };
+        if (panel == BotPanel.Access) profileSync?.RequestRefresh();
         var text = panel switch {
             BotPanel.Images => Texts.ImagesMenu(options), BotPanel.Usage => jobs.Usage(actor), BotPanel.Access => access.Manage(actor, "/access", "", key),
             BotPanel.Identity => Texts.Identity(actor), BotPanel.Privacy => Texts.Privacy(options.RetentionDays),
