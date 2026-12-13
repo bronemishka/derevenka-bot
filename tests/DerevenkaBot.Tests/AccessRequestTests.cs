@@ -137,11 +137,58 @@ public sealed class AccessRequestTests : IDisposable
         Assert.Contains("Друг &lt;b&gt;&amp;&lt;/b&gt;", text);
         Assert.DoesNotContain("Друг <b>", text);
     }
-    private static JsonElement Message(string text, Actor actor, int id) => JsonSerializer.SerializeToElement(new { update_id = id,
-        message = new { message_id = id, text, chat = new { id = actor.ChatId, type = "private" }, from = new { id = actor.UserId, first_name = "Друг" } } });
-    private static JsonElement Callback(string data, Actor actor, int id) => JsonSerializer.SerializeToElement(new { update_id = id,
-        callback_query = new { id = "callback-" + id, data, from = new { id = actor.UserId, first_name = "Друг" },
-            message = new { message_id = 10, chat = new { id = actor.ChatId, type = "private" } } } });
+
+    [Fact]
+    public async Task ConfiguredFriendIsRecognizableAfterMessageAndRenamedFromCallbackWithoutAnExtraGrant()
+    {
+        options.AllowedUsers = [User.UserId];
+        var handler = new ImageUpdateHandler(options, new(), db, new(db, options), new LocalAssetStore(options, db), telegram);
+        await handler.HandleAsync(Message("/start", User, 10, "Аня <A>", "Север", "north"), default);
+        var restored = new ImageDatabase(options); restored.Migrate();
+        var access = new ImageAccessService(restored, options);
+        var list = access.Manage(Owner, "/access", "", "show");
+        Assert.Contains("Аня &lt;A&gt; Север · @north", list); Assert.Contains("<code>2</code>", list);
+        await handler.HandleAsync(Callback("ai:ui:usage", User, 11, "Анна"), default);
+        list = access.Manage(Owner, "/access", "", "show-again");
+        Assert.Contains("Анна", list); Assert.DoesNotContain("@north", list);
+        Assert.Empty(db.Run(s => s.AccessGrants));
+        options.AllowedUsers = [];
+        Assert.False(access.IsAllowed(User));
+        Assert.DoesNotContain("Анна", access.Manage(Owner, "/access", "", "removed"));
+    }
+
+    [Fact]
+    public void OldApplicationProvidesTheNameBeforeNextVisitAndNeverRestoresAnOldHandle()
+    {
+        var request = Submit(); requests.Decide(Owner, request.Id, true);
+        var access = new ImageAccessService(db, options);
+        Assert.Contains("Друг &lt;b&gt;&amp;&lt;/b&gt; · @friend", access.Manage(Owner, "/access", "", "first"));
+        new AccessProfileStore(db).Remember(new(2, "Новое имя", null), verified: true);
+        var text = access.Manage(Owner, "/access", "", "second");
+        Assert.Contains("Новое имя", text); Assert.DoesNotContain("friend", text);
+        Assert.DoesNotContain("Новое имя", access.Manage(User, "/access", "", "other-user"));
+    }
+
+    [Fact]
+    public async Task ObservingGroupUseOrDeniedUserNeverAddsAPersonalPermission()
+    {
+        options.AllowedChats = [-100];
+        var handler = new ImageUpdateHandler(options, new(), db, new(db, options), new LocalAssetStore(options, db), telegram);
+        await handler.HandleAsync(Message("/start", new(-100, 8, false), 20, "Участник"), default);
+        await handler.HandleAsync(Message("/start", new(9, 9, true), 21, "Нет доступа"), default);
+        var known = new AccessProfileStore(db).ReadKnown();
+        Assert.True(known.ContainsKey(8)); Assert.False(known.ContainsKey(9));
+        var access = new ImageAccessService(db, options);
+        Assert.Empty(db.Run(s => s.AccessGrants)); Assert.False(access.IsAllowed(new(8, 8, true)));
+        Assert.DoesNotContain("Участник", access.Manage(Owner, "/access", "", "list"));
+    }
+    private static JsonElement Message(string text, Actor actor, int id, string name = "Друг", string? last = null, string? username = null) =>
+        JsonSerializer.SerializeToElement(new { update_id = id, message = new { message_id = id, text,
+            chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" },
+            from = new { id = actor.UserId, first_name = name, last_name = last, username } } });
+    private static JsonElement Callback(string data, Actor actor, int id, string name = "Друг") => JsonSerializer.SerializeToElement(new { update_id = id,
+        callback_query = new { id = "callback-" + id, data, from = new { id = actor.UserId, first_name = name },
+            message = new { message_id = 10, chat = new { id = actor.ChatId, type = actor.IsPrivate ? "private" : "supergroup" } } } });
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

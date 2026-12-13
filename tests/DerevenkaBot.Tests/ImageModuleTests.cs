@@ -195,11 +195,11 @@ public sealed class ImageModuleTests : IDisposable
         options.OwnerUserId = 1;
         var reply = new Dictionary<string, object>
         {
-            ["message_id"] = 5, ["from"] = new { id = forwarded ? 1 : 2, is_bot = false }, ["text"] = "Привет"
+            ["message_id"] = 5, ["from"] = new { id = forwarded ? 1 : 2, is_bot = false, first_name = forwarded ? "Переслал" : "Друг" }, ["text"] = "Привет"
         };
         if (forwarded)
             reply["forward_origin"] = hidden ? new { type = "hidden_user", sender_user_name = "Друг" } :
-                (object)new { type = "user", sender_user = new { id = 2, is_bot = false } };
+                (object)new { type = "user", sender_user = new { id = 2, is_bot = false, first_name = "Друг", username = "original" } };
         var update = JsonSerializer.SerializeToElement(new { update_id = 500, message = new {
             message_id = 10, chat = new { id = -100, type = "supergroup" }, from = new { id = 1 },
             text = "/ai_allow", reply_to_message = reply } });
@@ -213,6 +213,9 @@ public sealed class ImageModuleTests : IDisposable
         {
             var grant = Assert.Single(db.Run(s => s.AccessGrants));
             Assert.Equal(2, grant.TargetId); Assert.True(grant.Allowed);
+            var profile = new AccessProfileStore(db).ReadKnown()[2];
+            Assert.Equal("Друг", profile.DisplayName);
+            Assert.Equal(forwarded ? "original" : null, profile.Username);
         }
         Assert.Empty(db.Run(s => s.Jobs));
     }

@@ -53,6 +53,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             prompt = pieces.Length == 2 ? pieces[1].Trim() : "";
         }
         int? replyId = message.TryGetProperty("reply_to_message", out var reply) ? reply.GetProperty("message_id").GetInt32() : null;
+        TelegramUserProfile? forwardedTarget = null;
         var file = GetFile(message);
         var albumId = message.TryGetProperty("media_group_id", out var album) ? album.GetString() : null;
         if ((file != null || albumId != null) && db.Run(s => s.Updates.Any(x => x.Id == key))) return true;
@@ -86,17 +87,22 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             command = replyPrompt.Action switch { "chat" => "/chat", "draw-edit" => "draw-edit", "allow" => "/allow", "revoke" => "/revoke", _ => "/imagine" };
             if (command is "/allow" or "/revoke" && message.TryGetProperty("forward_origin", out _))
             {
-                var forwardedUser = GetReplyUserId(message);
-                if (forwardedUser == null)
+                forwardedTarget = GetReplyUser(message);
+                if (forwardedTarget == null)
                 { await telegram.SendTextAsync(actor.ChatId, messageId, Texts.ReplyUserUnavailable, ct); return true; }
-                prompt = forwardedUser.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                prompt = forwardedTarget.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
             replyId = replyPrompt.SourceMessageId;
         }
         else if (explicitImagine) replyPrompt = null;
         var chatAnswer = replyId is { } answerId ? chats?.FindAnswer(actor, answerId) : null;
         var chatReply = chatAnswer != null;
-        if (command == "" && file == null && albumId == null && !message.TryGetProperty("document", out _) && !chatReply) return false;
+        if (command == "" && file == null && albumId == null && !message.TryGetProperty("document", out _) && !chatReply)
+        {
+            if (actor.IsPrivate && ReadProfile(from) is { HasDetails: true } sender) access.Observe(actor, sender);
+            return false;
+        }
+        var actorAllowed = access.Observe(actor, ReadProfile(from));
         if (command == "/request_access")
         { await RequestAccess(actor, from, messageId, key, ct); return true; }
         if (command == "/requests")
@@ -113,11 +119,11 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 if (MarkCallback(key)) await Ask(actor, messageId, command[1..], null, ct);
                 return true;
             }
-            var targetUser = replyId != null ? GetReplyUserId(reply) : null;
+            var targetUser = replyId != null ? GetReplyUser(reply) : null;
             var adminPrompt = replyPrompt ?? conversation.FindActive(actor);
             var response = access.IsOwner(actor.UserId) && command != "/access" && prompt.Length == 0 && replyId != null && targetUser == null
                 ? Texts.ReplyUserUnavailable
-                : access.Manage(actor, command, prompt, key, targetUser);
+                : access.Manage(actor, command, prompt, key, targetUser?.UserId, forwardedTarget ?? targetUser);
             if (command != "/access" && response != Texts.AlreadyHandled && adminPrompt?.Owner == actor && adminPrompt.Action == command[1..] &&
                 db.Run(s => s.Updates.Any(x => x.Id == key)))
             {
@@ -132,7 +138,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             else await telegram.SendTextAsync(actor.ChatId, messageId, response, ct);
             return true;
         }
-        if (!access.IsAllowed(actor))
+        if (!actorAllowed)
         {
             if (!actor.IsPrivate && command == "" && !chatReply) return false;
             await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true;
@@ -279,7 +285,9 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var id = callback.GetProperty("id").GetString()!;
         if (!callback.TryGetProperty("message", out var message))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
-        var actor = GetActor(message, callback.GetProperty("from"));
+        var from = callback.GetProperty("from");
+        var actor = GetActor(message, from);
+        var actorAllowed = access.Observe(actor, ReadProfile(from));
         var messageId = message.GetProperty("message_id").GetInt32();
         if (data.StartsWith("ai:ar:"))
         {
@@ -292,10 +300,10 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 await telegram.UpdateAccessReviewAsync(actor.ChatId, messageId, decision.Request, ct);
             return true;
         }
-        if (data.StartsWith("ai:ui:")) return await Navigate(data[6..], actor, messageId, id, key, callback.GetProperty("from"), ct);
+        if (data.StartsWith("ai:ui:")) return await Navigate(data[6..], actor, messageId, id, key, from, actorAllowed, ct);
         if (!Guid.TryParseExact(data[5..], "N", out var generation))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
-        var asset = access.IsAllowed(actor) ? PublishedAsset(actor, messageId, generation) : null;
+        var asset = actorAllowed ? PublishedAsset(actor, messageId, generation) : null;
         if (asset == null) { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
         if (data.StartsWith("ai:r:"))
         {
@@ -382,7 +390,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         }
         return image != null && s.Assets.Any(x => x.Id == image && x.ExpiresAt > now);
     });
-    private async Task<bool> Navigate(string action, Actor actor, int messageId, string callbackId, string key, JsonElement requester, CancellationToken ct)
+    private async Task<bool> Navigate(string action, Actor actor, int messageId, string callbackId, string key, JsonElement requester,
+        bool actorAllowed, CancellationToken ct)
     {
         if (action == "request")
         {
@@ -394,7 +403,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }
             await telegram.AnswerCallbackAsync(callbackId, "📥", ct); await ShowRequests(actor, messageId, ct); return true;
         }
-        if (action != "id" && !access.IsAllowed(actor))
+        if (action != "id" && !actorAllowed)
         { await telegram.AnswerCallbackAsync(callbackId, Texts.Denied, ct); return true; }
         if (action is "allow" or "revoke" or "access" && !access.IsOwner(actor.UserId))
         { await telegram.AnswerCallbackAsync(callbackId, Texts.OwnerRequired, ct); return true; }
@@ -487,10 +496,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     }
     private async Task RequestAccess(Actor actor, JsonElement user, int messageId, string key, CancellationToken ct)
     {
-        var name = string.Join(" ", new[] { "first_name", "last_name" }.Select(property =>
-            user.TryGetProperty(property, out var value) ? value.GetString() : null).Where(x => !string.IsNullOrWhiteSpace(x)));
-        var username = user.TryGetProperty("username", out var nick) ? nick.GetString() : null;
-        var result = requests.Submit(actor, name, username, key);
+        var profile = ReadProfile(user);
+        var result = requests.Submit(actor, profile?.DisplayName ?? "", profile?.Username, key);
         await telegram.SendPanelAsync(actor, messageId, result.Text, access.IsAllowed(actor) ? BotPanel.Home : BotPanel.Locked,
             access.IsOwner(actor.UserId), ct);
     }
@@ -505,7 +512,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private static Actor GetActor(JsonElement message, JsonElement from) => new(
         message.GetProperty("chat").GetProperty("id").GetInt64(), from.GetProperty("id").GetInt64(),
         message.GetProperty("chat").GetProperty("type").GetString() == "private");
-    private static long? GetReplyUserId(JsonElement message)
+    private static TelegramUserProfile? GetReplyUser(JsonElement message)
     {
         // For forwarded messages use the visible original author, never the person forwarding it.
         JsonElement user;
@@ -515,8 +522,14 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
                 !origin.TryGetProperty("sender_user", out user)) return null;
         }
         else if (message.TryGetProperty("sender_chat", out _) || !message.TryGetProperty("from", out user)) return null;
-        if (user.TryGetProperty("is_bot", out var isBot) && isBot.GetBoolean()) return null;
-        return user.TryGetProperty("id", out var id) && id.TryGetInt64(out var value) && value > 0 ? value : null;
+        return ReadProfile(user);
+    }
+    private static TelegramUserProfile? ReadProfile(JsonElement user)
+    {
+        if (!user.TryGetProperty("id", out var id) || !id.TryGetInt64(out var value) || value <= 0 ||
+            user.TryGetProperty("is_bot", out var botFlag) && botFlag.GetBoolean()) return null;
+        string? Field(string key) => user.TryGetProperty(key, out var field) ? field.GetString() : null;
+        return TelegramUserProfile.FromNames(value, Field("first_name"), Field("last_name"), Field("username"));
     }
     private static InputFile? GetFile(JsonElement message)
     {

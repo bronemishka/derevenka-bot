@@ -40,10 +40,15 @@ public sealed class ImageDatabase(ImageOptions options)
             { DataSource = Path.Combine(options.StoragePath, "images.db"), DefaultTimeout = 30 }.ToString();
         }
     }
+    internal SqliteConnection OpenConnection()
+    {
+        var connection = new SqliteConnection(ConnectionString);
+        connection.Open();
+        return connection;
+    }
     public void Migrate()
     {
-        using var connection = new SqliteConnection(ConnectionString);
-        connection.Open();
+        using var connection = OpenConnection();
         using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS ImageSchema(Version INTEGER PRIMARY KEY);";
         command.ExecuteNonQuery();
@@ -69,6 +74,10 @@ public sealed class ImageDatabase(ImageOptions options)
                 WHERE coalesce(json_extract(Payload,'$.Removed'),0)=0;
             INSERT OR IGNORE INTO ImageSchema VALUES(8);
             CREATE UNIQUE INDEX IF NOT EXISTS IX_ImageAccessRequests_PendingUser ON ImageAccessRequests(json_extract(Payload,'$.Applicant.UserId')) WHERE json_extract(Payload,'$.Status')=0;
+            CREATE TABLE IF NOT EXISTS ImageAccessProfiles(
+                UserId INTEGER PRIMARY KEY CHECK(UserId > 0), DisplayName TEXT NOT NULL DEFAULT '', Username TEXT,
+                Verified INTEGER NOT NULL DEFAULT 0, LookupAfter INTEGER NOT NULL DEFAULT 0);
+            INSERT OR IGNORE INTO ImageSchema VALUES(9);
             """;
         command.ExecuteNonQuery();
         tx.Commit();
