@@ -85,6 +85,12 @@ public sealed class ImageDatabase(ImageOptions options)
                 Kind INTEGER NOT NULL, Body TEXT NOT NULL, Due INTEGER NOT NULL DEFAULT 0, Attempts INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS IX_SantaMail_Due ON SantaMail(Due);
             INSERT OR IGNORE INTO ImageSchema VALUES(10);
+            CREATE TABLE IF NOT EXISTS ChannelProfiles(OwnerId INTEGER PRIMARY KEY, Payload TEXT NOT NULL CHECK(json_valid(Payload)));
+            CREATE TABLE IF NOT EXISTS ChannelPosts(
+                OwnerId INTEGER NOT NULL, PostKey TEXT NOT NULL, Due INTEGER NOT NULL, Payload TEXT,
+                PRIMARY KEY(OwnerId,PostKey));
+            CREATE INDEX IF NOT EXISTS IX_ChannelPosts_Pending ON ChannelPosts(OwnerId,Due) WHERE Payload IS NOT NULL;
+            INSERT OR IGNORE INTO ImageSchema VALUES(11);
             """;
         command.ExecuteNonQuery();
         tx.Commit();

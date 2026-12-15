@@ -36,6 +36,7 @@ public static class DependencyInjection
         services.AddHostedService(sp => sp.GetRequiredService<TelegramAccessProfiles>());
         services.AddHostedService<AccessRequestWorker>();
         services.AddHostedService<SantaMailWorker>();
+        services.AddHostedService<ChannelCommentWorker>();
         services.AddHostedService<ChatJobWorker>();
         services.AddHostedService<ImageJobWorker>();
         services.AddHostedService<PromptCleanupWorker>();
