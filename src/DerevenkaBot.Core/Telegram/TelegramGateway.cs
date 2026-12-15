@@ -18,8 +18,35 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
     private readonly ConcurrentDictionary<long, byte> unsupportedDraftChats = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> progressBackoff = new();
     public async Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct) =>
-        (await client.SendMessage(chatId, text, parseMode: ParseMode.Html, replyParameters: Reply(messageId),
+        (await client.SendMessage(chatId, text, parseMode: ParseMode.Html, replyParameters: messageId > 0 ? Reply(messageId) : null,
             linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct)).Id;
+
+    public async Task ShowCardAsync(long chatId, BotCard card, int? editMessageId, CancellationToken ct)
+    {
+        static InlineKeyboardButton ConvertButton(BotButton button)
+        {
+            if (button.Url != null) return InlineKeyboardButton.WithUrl(button.Text, button.Url);
+            if (button.Copy != null) return new() { Text = button.Text, CopyText = new() { Text = button.Copy } };
+            return Button(button.Text, button.Action!);
+        }
+        var keyboard = new InlineKeyboardMarkup(card.Rows.Select(row => row.Select(ConvertButton)));
+        if (editMessageId is { } messageId)
+        {
+            try
+            {
+                await client.EditMessageText(chatId, messageId, card.Text, parseMode: ParseMode.Html,
+                    replyMarkup: keyboard, linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct);
+                return;
+            }
+            catch (ApiRequestException ex) when (ex.ErrorCode == 400 && ex.Message.Contains("message is not modified", StringComparison.OrdinalIgnoreCase))
+            { return; }
+            catch (ApiRequestException ex) when (ex.ErrorCode == 400 &&
+                (ex.Message.Contains("message to edit not found", StringComparison.OrdinalIgnoreCase) ||
+                 ex.Message.Contains("message can't be edited", StringComparison.OrdinalIgnoreCase))) { }
+        }
+        await client.SendMessage(chatId, card.Text, parseMode: ParseMode.Html, replyMarkup: keyboard,
+            linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct);
+    }
 
     public async Task<int> SendPanelAsync(Actor actor, int messageId, string text, BotPanel panel, bool isOwner, CancellationToken ct)
     {
@@ -188,17 +215,22 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
     private InlineKeyboardMarkup PanelKeyboard(Actor actor, BotPanel panel, bool isOwner)
     {
         var rows = new List<InlineKeyboardButton[]>();
+        var santa = actor.IsPrivate || string.IsNullOrWhiteSpace(settings.Username)
+            ? Button("🎅 Тайный Санта", "ss:start")
+            : InlineKeyboardButton.WithUrl("🎅 Тайный Санта", $"https://t.me/{settings.Username.TrimStart('@')}?start=santa");
         if (panel == BotPanel.Locked)
         {
             rows.Add(actor.IsPrivate || string.IsNullOrWhiteSpace(settings.Username)
                 ? [Button("📨 Запросить доступ", "ai:ui:request", KeyboardButtonStyle.Primary)]
                 : [InlineKeyboardButton.WithUrl("📨 Запросить доступ в личке", $"https://t.me/{Uri.EscapeDataString(settings.Username)}?start=access")]);
+            rows.Add([santa]);
             rows.Add([new() { Text = "📋 Скопировать мой ID", CopyText = new CopyTextButton { Text = actor.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture) } }]);
             return new(rows);
         }
         if (panel == BotPanel.Home)
         {
             rows.Add([Button("💬 Чат", "ai:ui:chat", KeyboardButtonStyle.Primary), Button("🎨 Картинки", "ai:ui:images", KeyboardButtonStyle.Primary)]);
+            rows.Add([santa]);
             rows.Add([Button("📊 Статистика", "ai:ui:usage"), Button("🪪 Мой ID", "ai:ui:id")]);
             rows.Add([Button("🗂 История и данные", "ai:ui:privacy"), Button("🆕 Начать заново", "ai:ui:reset")]);
             if (isOwner && actor.IsPrivate) rows.Add([Button("🔑 Управление доступом", "ai:ui:access")]);

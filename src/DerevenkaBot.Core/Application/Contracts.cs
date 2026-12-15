@@ -36,6 +36,8 @@ public interface ITelegramGateway
     Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct);
     Task<Stream> DownloadAsync(InputFile file, CancellationToken ct);
     Task AnswerCallbackAsync(string id, string text, CancellationToken ct);
+    Task ShowCardAsync(long chatId, BotCard card, int? editMessageId, CancellationToken ct) =>
+        SendTextAsync(chatId, 0, card.Text, ct);
     Task<int> SendPanelAsync(Actor actor, int messageId, string text, BotPanel panel, bool isOwner, CancellationToken ct) =>
         SendTextAsync(actor.ChatId, messageId, text, ct);
     Task<int> RequestReplyAsync(Actor actor, int messageId, string text, CancellationToken ct) =>

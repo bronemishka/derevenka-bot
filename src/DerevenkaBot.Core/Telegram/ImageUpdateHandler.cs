@@ -15,6 +15,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private readonly PromptCleanup promptCleanup = new(db, telegram);
     private readonly AccessRequestService requests = new(db, options);
     private readonly TelegramImageInputs uploads = new(db, options, assets, telegram);
+    private readonly SantaHandler santa = new(db, options, bot, telegram, chats);
     public Task<bool> HandleAsync(global::Telegram.Bot.Types.Update update, CancellationToken ct) =>
         HandleAsync(JsonSerializer.SerializeToElement(update, global::Telegram.Bot.JsonBotAPI.Options), ct);
     internal void BufferAlbums(IEnumerable<global::Telegram.Bot.Types.Update> updates)
@@ -48,10 +49,16 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             var name = pieces[0].Split('@', 2);
             if (name.Length == 2 && !name[1].Equals(bot.Username, StringComparison.OrdinalIgnoreCase)) return false;
             command = name[0].ToLowerInvariant();
+            prompt = pieces.Length == 2 ? pieces[1].Trim() : "";
+            if (command == "/santa" || command == "/start" && (prompt == "santa" || prompt.StartsWith("santa_", StringComparison.Ordinal)))
+            {
+                access.Observe(actor, ReadProfile(from));
+                await santa.OpenAsync(actor, prompt == "santa" ? "" : prompt, ct);
+                return true;
+            }
             if (command.StartsWith("/ai_")) command = "/" + command[4..];
             if (command == "/start") command = "/help";
             if (command is not ("/chat" or "/imagine" or "/edit" or "/reset" or "/cancel" or "/help" or "/usage" or "/allow" or "/revoke" or "/access" or "/id" or "/request_access" or "/requests")) return false;
-            prompt = pieces.Length == 2 ? pieces[1].Trim() : "";
         }
         int? replyId = message.TryGetProperty("reply_to_message", out var reply) ? reply.GetProperty("message_id").GetInt32() : null;
         TelegramUserProfile? forwardedTarget = null;
@@ -59,9 +66,22 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var albumId = message.TryGetProperty("media_group_id", out var album) ? album.GetString() : null;
         if ((file != null || albumId != null) && db.Run(s => s.Updates.Any(x => x.Id == key))) return true;
         var explicitImagine = command == "/imagine";
-        var useActivePrompt = explicitImagine || actor.IsPrivate && command == "";
+        var useActivePrompt = explicitImagine || actor.IsPrivate && command is "" or "/cancel";
         var replyPrompt = replyId != null ? conversation.FindReply(actor.ChatId, replyId.Value) :
             useActivePrompt ? conversation.FindActive(actor) : null;
+        // A private note can leave this chat only as a reply to the matching invitation.
+        if (replyId == null && command == "" && replyPrompt != null &&
+            (replyPrompt.Action.StartsWith("ss:tosanta:") || replyPrompt.Action.StartsWith("ss:togift:")))
+            replyPrompt = null;
+        if (replyPrompt?.Action.StartsWith("ss:", StringComparison.Ordinal) == true && command is "" or "/cancel")
+        {
+            if (ReadProfile(from) is { } player)
+            {
+                access.Observe(actor, player);
+                await santa.InputAsync(actor, player, replyPrompt, message.TryGetProperty("text", out _) ? prompt : "", command == "/cancel", ct);
+            }
+            return true;
+        }
         // A pending /chat invitation also requires an explicit Reply.
         if (replyId == null && replyPrompt?.Action is "chat" or "draw-edit") replyPrompt = null;
         if (explicitImagine && replyPrompt != null && (replyPrompt.Owner != actor || replyPrompt.ExpiresAt <= DateTimeOffset.UtcNow))
@@ -144,6 +164,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (!actorAllowed)
         {
             if (!actor.IsPrivate && command == "" && !chatReply) return false;
+            if (command == "/help") await CloseForNavigationAsync(actor, ct);
             await telegram.SendPanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct); return true;
         }
         if (command == "draw-edit" && replyId is { } draftId)
@@ -284,14 +305,28 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private async Task<bool> Callback(JsonElement callback, string key, CancellationToken ct)
     {
         var data = callback.TryGetProperty("data", out var d) ? d.GetString() : null;
-        if (data == null || !(data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:q:") || data.StartsWith("ai:ar:"))) return false;
+        if (data == null || !(data.StartsWith("ss:") || data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:q:") || data.StartsWith("ai:ar:"))) return false;
         var id = callback.GetProperty("id").GetString()!;
         if (!callback.TryGetProperty("message", out var message))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
         var from = callback.GetProperty("from");
         var actor = GetActor(message, from);
-        var actorAllowed = access.Observe(actor, ReadProfile(from));
+        var profile = ReadProfile(from);
+        var actorAllowed = access.Observe(actor, profile);
         var messageId = message.GetProperty("message_id").GetInt32();
+        if (data.StartsWith("ss:", StringComparison.Ordinal))
+        {
+            if (profile == null) return false;
+            await santa.ClickAsync(actor, profile, data, messageId, id, key, ct);
+            return true;
+        }
+        if (profile != null && data == "ai:ui:cancel" && conversation.FindReply(actor.ChatId, messageId) is { } input &&
+            input.Action.StartsWith("ss:", StringComparison.Ordinal))
+        {
+            await telegram.AnswerCallbackAsync(id, "Ввод закрыт", ct);
+            await santa.InputAsync(actor, profile, input, "", true, ct);
+            return true;
+        }
         if (data.StartsWith("ai:ar:"))
         {
             var parts = data.Split(':');
@@ -406,6 +441,13 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         {
             if (!MarkCallback(key)) { await telegram.AnswerCallbackAsync(callbackId, Texts.AlreadyHandled, ct); return true; }
             await telegram.AnswerCallbackAsync(callbackId, "📥", ct); await ShowRequests(actor, messageId, ct); return true;
+        }
+        if (action == "help" && !actorAllowed)
+        {
+            await CloseForNavigationAsync(actor, ct);
+            await telegram.AnswerCallbackAsync(callbackId, "🏠", ct);
+            await telegram.UpdatePanelAsync(actor, messageId, Texts.Denied, BotPanel.Locked, false, ct);
+            return true;
         }
         if (action != "id" && !actorAllowed)
         { await telegram.AnswerCallbackAsync(callbackId, Texts.Denied, ct); return true; }

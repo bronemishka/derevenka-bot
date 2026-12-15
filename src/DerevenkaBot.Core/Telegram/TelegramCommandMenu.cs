@@ -14,6 +14,7 @@ public sealed class TelegramCommandMenu(ITelegramBotClient client, ImageOptions 
     [
         new() { Command = "chat", Description = "Задать вопрос — продолжай ответом на сообщение бота" },
         new() { Command = "imagine", Description = "Нарисовать по описанию или изменить приложенные фото" },
+        new() { Command = "santa", Description = "Тайный Санта · мои игры и вход по коду" },
         new() { Command = "reset", Description = "Начать разговор и картинки заново" },
         new() { Command = "cancel", Description = "Отменить ввод описания или ID" },
         new() { Command = "usage", Description = "Посмотреть количество запросов и расходы" },

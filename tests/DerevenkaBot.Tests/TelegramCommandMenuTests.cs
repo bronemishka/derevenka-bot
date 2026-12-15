@@ -38,6 +38,7 @@ public sealed class TelegramCommandMenuTests
             Assert.Equal(names.Length, names.Distinct().Count());
             Assert.Contains("legacy", names);
             Assert.Contains("chat", names);
+            Assert.Contains("santa", names);
             Assert.Contains("imagine", names); Assert.Contains("reset", names);
             Assert.DoesNotContain("edit", names); Assert.DoesNotContain("ai_edit", names);
             Assert.Contains("usage", names); Assert.Contains("help", names); Assert.Contains("ai_id", names);

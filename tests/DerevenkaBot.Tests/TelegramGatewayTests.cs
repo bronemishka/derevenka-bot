@@ -10,6 +10,30 @@ namespace DerevenkaBot.Tests;
 public sealed class TelegramGatewayTests
 {
     [Theory]
+    [InlineData(null)]
+    [InlineData(21)]
+    public async Task GameCardUsesInlineActionsAndNoReplyToSomeoneElsesMessage(int? editId)
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            Assert.EndsWith(editId == null ? "/sendMessage" : "/editMessageText", request.RequestUri!.AbsolutePath);
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var message = json.RootElement;
+            Assert.False(message.TryGetProperty("reply_parameters", out _));
+            Assert.Equal(42, message.GetProperty("chat_id").GetInt64());
+            if (editId != null) Assert.Equal(editId, message.GetProperty("message_id").GetInt32());
+            var rows = message.GetProperty("reply_markup").GetProperty("inline_keyboard");
+            Assert.Equal("ss:menu", rows[0][0].GetProperty("callback_data").GetString());
+            Assert.Equal("https://t.me/TestBot?start=santa", rows[1][0].GetProperty("url").GetString());
+            Assert.Equal("012345", rows[1][1].GetProperty("copy_text").GetProperty("text").GetString());
+            return Success();
+        }));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        var card = new BotCard("Игра").Row(new BotButton("Игры", "ss:menu"))
+            .Row(new BotButton("Войти", Url: "https://t.me/TestBot?start=santa"), new BotButton("Код", Copy: "012345"));
+        await gateway.ShowCardAsync(42, card, editId, default);
+    }
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ChatAnswerOffersDrawingAndPreviewOffersEditAndConfirmation(bool fallback)
@@ -97,6 +121,7 @@ public sealed class TelegramGatewayTests
             Assert.Equal("ai:ui:chat", choices[0].GetProperty("callback_data").GetString());
             Assert.Equal("🎨 Картинки", choices[1].GetProperty("text").GetString());
             Assert.Equal("ai:ui:images", choices[1].GetProperty("callback_data").GetString());
+            Assert.Contains("ss:start", panel.GetProperty("reply_markup").GetRawText());
         }
         Assert.Contains("ai:ui:access", sent[0].GetProperty("reply_markup").GetRawText());
         Assert.DoesNotContain("ai:ui:access", sent[1].GetProperty("reply_markup").GetRawText());
