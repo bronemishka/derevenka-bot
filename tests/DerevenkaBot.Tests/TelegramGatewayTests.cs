@@ -9,6 +9,48 @@ namespace DerevenkaBot.Tests;
 
 public sealed class TelegramGatewayTests
 {
+    [Theory]
+    [InlineData("member", false, true, DiscussionAccess.PrivacyMode)]
+    [InlineData("administrator", false, true, DiscussionAccess.Ready)]
+    [InlineData("member", true, true, DiscussionAccess.Ready)]
+    [InlineData("member", true, false, DiscussionAccess.CannotSend)]
+    [InlineData("left", false, false, DiscussionAccess.NotMember)]
+    public async Task DiscussionCheckUsesLinkedGroupAndBotPrivacy(string status, bool allMessages, bool send, DiscussionAccess expected)
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            var user = new { id = 123, is_bot = true, first_name = "Test", can_read_all_group_messages = allMessages };
+            static HttpResponseMessage Result(object result) => new(HttpStatusCode.OK)
+                { Content = new StringContent(JsonSerializer.Serialize(new { ok = true, result })) };
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/getMe")) return Result(user);
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var body = json.RootElement;
+            var id = body.GetProperty("chat_id").GetInt64();
+            if (path.EndsWith("/getChat"))
+            {
+                if (id == -1) return Result(new { id, type = "channel", linked_chat_id = -2 });
+                Assert.Equal(-2, id);
+                return Result(new { id, type = "supergroup", permissions = new { can_send_messages = send } });
+            }
+            Assert.EndsWith("/getChatMember", path);
+            Assert.Equal(-2, id);
+            Assert.Equal(123, body.GetProperty("user_id").GetInt64());
+            return Result(new { status, user });
+        }));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        Assert.Equal(expected, await gateway.CheckDiscussionAsync(-1, default));
+    }
+
+    [Fact]
+    public async Task InaccessibleChannelDoesNotBreakOwnerMenu()
+    {
+        using var http = new HttpClient(new Stub(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            { Content = new StringContent("""{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}""") })));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        Assert.Equal(DiscussionAccess.Unknown, await gateway.CheckDiscussionAsync(-1, default));
+    }
+
     [Fact]
     public async Task CommentsUseStrictPlainRepliesInTheDiscussionWithoutChatButtons()
     {

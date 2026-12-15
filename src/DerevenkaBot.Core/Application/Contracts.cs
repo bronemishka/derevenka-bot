@@ -37,6 +37,8 @@ public interface ITelegramGateway
     Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct);
     Task SendCommentAsync(long discussionId, int postId, string text, CancellationToken ct) =>
         throw new NotSupportedException();
+    Task<DiscussionAccess> CheckDiscussionAsync(long channelId, CancellationToken ct) =>
+        Task.FromResult(DiscussionAccess.Unknown);
     Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct);
     Task<Stream> DownloadAsync(InputFile file, CancellationToken ct);
     Task AnswerCallbackAsync(string id, string text, CancellationToken ct);

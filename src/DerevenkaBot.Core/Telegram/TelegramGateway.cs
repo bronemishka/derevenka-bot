@@ -22,6 +22,35 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
         _ = await client.SendMessage(discussionId, text, replyParameters: new() { MessageId = postId, AllowSendingWithoutReply = false },
             linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct);
 
+    public async Task<DiscussionAccess> CheckDiscussionAsync(long channelId, CancellationToken ct)
+    {
+        // This is a best-effort diagnostic. Private channels may be invisible to a bot in the group.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(6));
+        try
+        {
+            var channel = await client.GetChat(channelId, limit.Token);
+            if (channel.Type != ChatType.Channel) return DiscussionAccess.NotChannel;
+            if (channel.LinkedChatId is not long groupId || groupId == 0) return DiscussionAccess.NoDiscussion;
+            var me = await client.GetMe(limit.Token);
+            var member = await client.GetChatMember(groupId, me.Id, limit.Token);
+            if (member.Status is ChatMemberStatus.Administrator or ChatMemberStatus.Creator) return DiscussionAccess.Ready;
+            if (member.Status is ChatMemberStatus.Left or ChatMemberStatus.Kicked ||
+                member is ChatMemberRestricted { IsMember: false }) return DiscussionAccess.NotMember;
+            if (me.CanReadAllGroupMessages != true) return DiscussionAccess.PrivacyMode;
+            if (member is ChatMemberRestricted restricted)
+                return restricted.CanSendMessages ? DiscussionAccess.Ready : DiscussionAccess.CannotSend;
+            var group = await client.GetChat(groupId, limit.Token);
+            return group.Permissions?.CanSendMessages switch
+            {
+                true => DiscussionAccess.Ready, false => DiscussionAccess.CannotSend, _ => DiscussionAccess.Unknown
+            };
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested &&
+            ex is RequestException or HttpRequestException or OperationCanceledException)
+        { return DiscussionAccess.Unknown; }
+    }
+
     public async Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct) =>
         (await client.SendMessage(chatId, text, parseMode: ParseMode.Html, replyParameters: messageId > 0 ? Reply(messageId) : null,
             linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct)).Id;

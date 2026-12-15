@@ -1,5 +1,7 @@
 namespace DerevenkaBot.Core.Domain;
 
+public enum DiscussionAccess { Unknown, Ready, NoDiscussion, NotMember, PrivacyMode, CannotSend, NotChannel }
+
 public sealed record ChannelProfile
 {
     public long ChannelId { get; init; }
