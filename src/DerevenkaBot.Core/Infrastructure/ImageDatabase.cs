@@ -78,6 +78,13 @@ public sealed class ImageDatabase(ImageOptions options)
                 UserId INTEGER PRIMARY KEY CHECK(UserId > 0), DisplayName TEXT NOT NULL DEFAULT '', Username TEXT,
                 Verified INTEGER NOT NULL DEFAULT 0, LookupAfter INTEGER NOT NULL DEFAULT 0);
             INSERT OR IGNORE INTO ImageSchema VALUES(9);
+            CREATE TABLE IF NOT EXISTS SantaGames(Code TEXT PRIMARY KEY, Payload TEXT NOT NULL CHECK(json_valid(Payload)));
+            CREATE TABLE IF NOT EXISTS SantaActions(Id TEXT PRIMARY KEY, GameCode TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS SantaMail(
+                Id INTEGER PRIMARY KEY AUTOINCREMENT, GameCode TEXT NOT NULL, UserId INTEGER NOT NULL,
+                Kind INTEGER NOT NULL, Body TEXT NOT NULL, Due INTEGER NOT NULL DEFAULT 0, Attempts INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS IX_SantaMail_Due ON SantaMail(Due);
+            INSERT OR IGNORE INTO ImageSchema VALUES(10);
             """;
         command.ExecuteNonQuery();
         tx.Commit();
