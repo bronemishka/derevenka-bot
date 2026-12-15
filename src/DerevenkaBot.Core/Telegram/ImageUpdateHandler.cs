@@ -16,6 +16,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private readonly AccessRequestService requests = new(db, options);
     private readonly TelegramImageInputs uploads = new(db, options, assets, telegram);
     private readonly SantaHandler santa = new(db, options, bot, telegram, chats);
+    private readonly ChannelHandler channel = new(db, options, telegram, chats);
     public Task<bool> HandleAsync(global::Telegram.Bot.Types.Update update, CancellationToken ct) =>
         HandleAsync(JsonSerializer.SerializeToElement(update, global::Telegram.Bot.JsonBotAPI.Options), ct);
     internal void BufferAlbums(IEnumerable<global::Telegram.Bot.Types.Update> updates)
@@ -24,7 +25,8 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         // Record parts in the same getUpdates response before any Telegram acknowledgement can delay a sibling.
         foreach (var update in updates)
         {
-            if (update.Message is not { MediaGroupId: { } group, From: { IsBot: false } sender } message) continue;
+            if (update.Message is not { MediaGroupId: { } group, From: { IsBot: false } sender } message ||
+                message.IsAutomaticForward) continue;
             var actor = new Actor(message.Chat.Id, sender.Id, message.Chat.Type == global::Telegram.Bot.Types.Enums.ChatType.Private);
             if (access.IsAllowed(actor))
                 uploads.Remember(actor, message.Id, group,
@@ -36,7 +38,10 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         if (!options.Enabled) return false;
         var key = "update:" + update.GetProperty("update_id").GetInt64();
         if (update.TryGetProperty("callback_query", out var callback)) return await Callback(callback, key, ct);
-        if (!update.TryGetProperty("message", out var message) || !message.TryGetProperty("from", out var from) ||
+        if (!update.TryGetProperty("message", out var message)) return false;
+        if (message.TryGetProperty("is_automatic_forward", out var automatic) && automatic.ValueKind == JsonValueKind.True)
+            return channel.Observe(message);
+        if (!message.TryGetProperty("from", out var from) ||
             from.TryGetProperty("is_bot", out var isBot) && isBot.GetBoolean()) return false;
         var actor = GetActor(message, from);
         var messageId = message.GetProperty("message_id").GetInt32();
@@ -50,6 +55,14 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
             if (name.Length == 2 && !name[1].Equals(bot.Username, StringComparison.OrdinalIgnoreCase)) return false;
             command = name[0].ToLowerInvariant();
             prompt = pieces.Length == 2 ? pieces[1].Trim() : "";
+            if (command == "/channel")
+            {
+                if (!channel.IsOwner(actor)) return false;
+                if (!MarkCallback(key)) return true;
+                await CloseForNavigationAsync(actor, ct);
+                await channel.CommandAsync(actor, messageId, message, prompt, ct);
+                return true;
+            }
             if (command == "/santa" || command == "/start" && (prompt == "santa" || prompt.StartsWith("santa_", StringComparison.Ordinal)))
             {
                 access.Observe(actor, ReadProfile(from));
@@ -305,7 +318,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
     private async Task<bool> Callback(JsonElement callback, string key, CancellationToken ct)
     {
         var data = callback.TryGetProperty("data", out var d) ? d.GetString() : null;
-        if (data == null || !(data.StartsWith("ss:") || data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:q:") || data.StartsWith("ai:ar:"))) return false;
+        if (data == null || !(data.StartsWith("ch:") || data.StartsWith("ss:") || data.StartsWith("ai:ui:") || data.StartsWith("ai:r:") || data.StartsWith("ai:c:") || data.StartsWith("ai:o:") || data.StartsWith("ai:q:") || data.StartsWith("ai:ar:"))) return false;
         var id = callback.GetProperty("id").GetString()!;
         if (!callback.TryGetProperty("message", out var message))
         { await telegram.AnswerCallbackAsync(id, Texts.Unavailable, ct); return true; }
@@ -314,6 +327,14 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         var profile = ReadProfile(from);
         var actorAllowed = access.Observe(actor, profile);
         var messageId = message.GetProperty("message_id").GetInt32();
+        if (data.StartsWith("ch:", StringComparison.Ordinal))
+        {
+            if (channel.IsOwner(actor) && !MarkCallback(key))
+            { await telegram.AnswerCallbackAsync(id, Texts.AlreadyHandled, ct); return true; }
+            if (data == "ch:menu" && channel.IsOwner(actor)) await CloseForNavigationAsync(actor, ct);
+            await channel.ClickAsync(actor, messageId, data, id, ct);
+            return true;
+        }
         if (data.StartsWith("ss:", StringComparison.Ordinal))
         {
             if (profile == null) return false;
@@ -578,7 +599,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         string? Field(string key) => user.TryGetProperty(key, out var field) ? field.GetString() : null;
         return TelegramUserProfile.FromNames(value, Field("first_name"), Field("last_name"), Field("username"));
     }
-    private static InputFile? GetFile(JsonElement message)
+    internal static InputFile? GetFile(JsonElement message)
     {
         if (message.ValueKind != JsonValueKind.Object) return null;
         if (message.TryGetProperty("photo", out var photos) && photos.GetArrayLength() > 0)

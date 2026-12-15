@@ -47,11 +47,13 @@ public sealed class TelegramCommandMenuTests
             if (scope.GetProperty("type").GetString() == "chat")
             {
                 Assert.Equal(777, scope.GetProperty("chat_id").GetInt64());
+                Assert.Contains("channel", names);
                 Assert.Contains("ai_allow", names); Assert.Contains("ai_revoke", names); Assert.Contains("ai_access", names);
             }
             else
             {
                 Assert.Equal("default", scope.GetProperty("type").GetString());
+                Assert.DoesNotContain("channel", names);
                 Assert.DoesNotContain("ai_allow", names); Assert.DoesNotContain("ai_revoke", names); Assert.DoesNotContain("ai_access", names);
             }
         }
