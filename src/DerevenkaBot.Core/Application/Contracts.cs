@@ -5,6 +5,8 @@ namespace DerevenkaBot.Core.Application;
 public interface IChatProvider
 {
     Task<string> ReplyAsync(IReadOnlyList<ChatMessage> messages, CancellationToken ct);
+    Task<ChannelReaction> CommentAsync(string instructions, IReadOnlyList<ChatMessage> post, CancellationToken ct) =>
+        throw new NotSupportedException();
     Task<string> PrepareDrawingAsync(string prompt, DrawingSource source, CancellationToken ct) =>
         ReplyAsync([new("user", Texts.DrawingInstructions(source.IsRevision)), new("user", source.Answer), new("user", prompt)], ct);
     async Task<string> ReplyStreamingAsync(IReadOnlyList<ChatMessage> messages, Action<string> onText, CancellationToken ct)
@@ -33,6 +35,8 @@ public interface IImageJobService
 public interface ITelegramGateway
 {
     Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct);
+    Task SendCommentAsync(long discussionId, int postId, string text, CancellationToken ct) =>
+        throw new NotSupportedException();
     Task<int> PublishAsync(ImageJob job, StoredAsset asset, Stream stream, CancellationToken ct);
     Task<Stream> DownloadAsync(InputFile file, CancellationToken ct);
     Task AnswerCallbackAsync(string id, string text, CancellationToken ct);

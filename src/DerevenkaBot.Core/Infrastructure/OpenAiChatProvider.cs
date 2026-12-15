@@ -15,25 +15,48 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
     public Task<string> ReplyStreamingAsync(IReadOnlyList<ChatMessage> messages, Action<string> onText, CancellationToken ct) =>
         RespondAsync(messages, onText, ct);
 
+    public async Task<ChannelReaction> CommentAsync(string instructions, IReadOnlyList<ChatMessage> post, CancellationToken ct)
+    {
+        var format = new
+        {
+            type = "json_schema", name = "channel_comment", strict = true,
+            schema = new
+            {
+                type = "object", additionalProperties = false,
+                properties = new { comment = new { type = "string" }, summary = new { type = "string" }, memory = new { type = "string" } },
+                required = new[] { "comment", "summary", "memory" }
+            }
+        };
+        var result = await RespondAsync(post, _ => { }, ct, instructions, "comment_refused", format);
+        try
+        {
+            using var json = JsonDocument.Parse(result);
+            string Field(string name) => json.RootElement.GetProperty(name).GetString()?.Trim() ?? throw new JsonException();
+            return new(Field("comment"), Field("summary"), Field("memory"));
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        { throw new ProviderException("comment_invalid_response"); }
+    }
+
     public Task<string> PrepareDrawingAsync(string prompt, DrawingSource source, CancellationToken ct)
     {
         ChatMessage[] messages = source.IsRevision
             ? [new("assistant", source.Answer), new("user", prompt)]
             : [new("user", prompt), new("assistant", source.Answer), new("user", "Подготовь описание иллюстрации по этому ответу.")];
-        return RespondAsync(messages, _ => { }, ct, Texts.DrawingInstructions(source.IsRevision));
+        return RespondAsync(messages, _ => { }, ct, Texts.DrawingInstructions(source.IsRevision), "drawing_refused");
     }
 
     private async Task<string> RespondAsync(IReadOnlyList<ChatMessage> messages, Action<string> onText, CancellationToken ct,
-        string? drawingInstructions = null)
+        string? instructions = null, string? refusalError = null, object? format = null)
     {
-        var webSearch = drawingInstructions == null && options.WebSearchEnabled;
+        var webSearch = instructions == null && options.WebSearchEnabled;
         using var request = new HttpRequestMessage(HttpMethod.Post, "responses");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", images.ApiKey);
         request.Content = JsonContent.Create(new
         {
             model = options.Model,
             tools = webSearch ? new[] { new { type = "web_search" } } : [],
-            instructions = drawingInstructions ?? $"Ты — помощник Telegram-бота #деревенька. Сегодня {DateTime.UtcNow:yyyy-MM-dd} (UTC). " +
+            instructions = instructions ?? $"Ты — помощник Telegram-бота #деревенька. Сегодня {DateTime.UtcNow:yyyy-MM-dd} (UTC). " +
                 "Отвечай на языке собеседника, по умолчанию по-русски. Сначала дай прямой ответ. " +
                 "Для сложного вопроса объясни существенные детали и приведи конкретный пример, если он поможет. " +
                 "Используй простой Markdown. Уточняй, что известно точно, а что остаётся предположением. " +
@@ -46,10 +69,11 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
                 "Если к вопросу приложено изображение, отвечай по видимым деталям. Если текст неразборчив, попроси крупный фрагмент. " +
                 "Для создания картинок предложи /imagine с описанием.",
             input = messages.Select(x => new { role = x.Role, content = MessageContent(x) }),
+            text = format == null ? null : new { format },
             max_output_tokens = options.MaxOutputTokens,
             stream = true,
             store = false
-        });
+        }, options: RequestJson);
         // Never repeat a paid POST automatically, even when the stream ends unexpectedly.
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!response.IsSuccessStatusCode)
@@ -69,7 +93,7 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
             if (response.Content.Headers.ContentType?.MediaType == "application/json")
             {
                 using var json = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-                var text = ReadAnswer(json.RootElement, drawingInstructions != null);
+                var text = ReadAnswer(json.RootElement, refusalError);
                 onText(text);
                 return text;
             }
@@ -87,8 +111,8 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
                 using var json = JsonDocument.Parse(data);
                 var root = json.RootElement;
                 var type = root.GetProperty("type").GetString();
-                if (drawingInstructions != null && type is "response.refusal.delta" or "response.refusal.done")
-                    throw new ProviderException("drawing_refused");
+                if (refusalError != null && type is "response.refusal.delta" or "response.refusal.done")
+                    throw new ProviderException(refusalError);
                 if (!searching && (type is "response.web_search_call.in_progress" or "response.web_search_call.searching" ||
                     type == "response.output_item.added" && root.TryGetProperty("item", out var item) &&
                     item.TryGetProperty("type", out var itemType) && itemType.GetString() == "web_search_call"))
@@ -117,7 +141,7 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
                 if (type == "response.completed")
                 {
                     completed = true;
-                    if (root.TryGetProperty("response", out var result)) finalAnswer = ReadAnswer(result, drawingInstructions != null);
+                    if (root.TryGetProperty("response", out var result)) finalAnswer = ReadAnswer(result, refusalError);
                 }
                 StreamedText Part()
                 {
@@ -152,6 +176,9 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
         { throw new ProviderException("chat_invalid_response"); }
     }
 
+    private static readonly JsonSerializerOptions RequestJson = new(JsonSerializerDefaults.Web)
+    { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
+
     private static object MessageContent(ChatMessage message)
     {
         if (message.Image is not { } image) return message.Content;
@@ -172,7 +199,7 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
         part.TryGetProperty("annotations", out var annotations) && annotations.ValueKind == JsonValueKind.Array
             ? annotations.EnumerateArray() : []);
 
-    private static string ReadAnswer(JsonElement root, bool drawing)
+    private static string ReadAnswer(JsonElement root, string? refusalError)
     {
         if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
             throw new ProviderException("chat_response_error");
@@ -190,7 +217,7 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
                         if (kind == "output_text") parts.Add(ReadText(part));
                         if (kind == "refusal")
                         {
-                            if (drawing) throw new ProviderException("drawing_refused");
+                            if (refusalError != null) throw new ProviderException(refusalError);
                             parts.Add(part.GetProperty("refusal").GetString()!);
                         }
                     }

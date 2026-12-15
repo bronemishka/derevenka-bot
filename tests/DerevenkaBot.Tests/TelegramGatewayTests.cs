@@ -9,6 +9,27 @@ namespace DerevenkaBot.Tests;
 
 public sealed class TelegramGatewayTests
 {
+    [Fact]
+    public async Task CommentsUseStrictPlainRepliesInTheDiscussionWithoutChatButtons()
+    {
+        using var http = new HttpClient(new Stub(async request =>
+        {
+            Assert.EndsWith("/sendMessage", request.RequestUri!.AbsolutePath);
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var body = json.RootElement;
+            Assert.Equal(-987, body.GetProperty("chat_id").GetInt64());
+            Assert.Equal("шутка <3", body.GetProperty("text").GetString());
+            Assert.False(body.TryGetProperty("parse_mode", out _));
+            Assert.False(body.TryGetProperty("reply_markup", out _));
+            var reply = body.GetProperty("reply_parameters");
+            Assert.Equal(70, reply.GetProperty("message_id").GetInt32());
+            Assert.False(reply.TryGetProperty("allow_sending_without_reply", out var allow) && allow.GetBoolean());
+            return Success();
+        }));
+        var gateway = new TelegramGateway(new TelegramBotClient(new TelegramBotClientOptions("123:fake") { RetryCount = 0 }, http), new());
+        await gateway.SendCommentAsync(-987, 70, "шутка <3", default);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData(21)]

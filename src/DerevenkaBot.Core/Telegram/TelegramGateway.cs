@@ -17,6 +17,11 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
     private readonly TelegramOptions settings = options ?? new();
     private readonly ConcurrentDictionary<long, byte> unsupportedDraftChats = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> progressBackoff = new();
+    // A deleted automatic forward must never turn a comment into a standalone group message.
+    public async Task SendCommentAsync(long discussionId, int postId, string text, CancellationToken ct) =>
+        _ = await client.SendMessage(discussionId, text, replyParameters: new() { MessageId = postId, AllowSendingWithoutReply = false },
+            linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct);
+
     public async Task<int> SendTextAsync(long chatId, int messageId, string text, CancellationToken ct) =>
         (await client.SendMessage(chatId, text, parseMode: ParseMode.Html, replyParameters: messageId > 0 ? Reply(messageId) : null,
             linkPreviewOptions: new() { IsDisabled = true }, cancellationToken: ct)).Id;
