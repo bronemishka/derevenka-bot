@@ -103,7 +103,7 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
                 await telegram.ShowCardAsync(actor.ChatId, Memory(profile, arg.Length > 1200), null, ct);
                 return;
         }
-        await telegram.ShowCardAsync(actor.ChatId, Home(profile, note), null, ct);
+        await telegram.ShowCardAsync(actor.ChatId, await HomeAsync(profile, ct, note), null, ct);
     }
 
     public async Task ClickAsync(Actor actor, int messageId, string data, string callback, CancellationToken ct)
@@ -121,31 +121,47 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
         await telegram.AnswerCallbackAsync(callback, "👌", ct);
         var card = action switch
         {
-            "pause" => Home(store.Configure(p => p with { EnabledFrom = null })),
-            "resume" when Available && profile.ChannelId < 0 => Home(store.Configure(p => p with { EnabledFrom = Now })),
+            "pause" => await HomeAsync(store.Configure(p => p with { EnabledFrom = null }), ct),
+            "resume" when Available && profile.ChannelId < 0 => await HomeAsync(store.Configure(p => p with { EnabledFrom = Now }), ct),
             "memory" => Memory(profile),
             "confirm" => new BotCard("Забыть все наблюдения и шесть последних шуток? Канал останется подключён.")
                 .Row(new BotButton("Да, забыть", $"ch:forget:{profile.Revision}"), new BotButton("Отмена", "ch:memory")),
             "forget" => Memory(store.Configure(p => p with { Lore = "", Recent = [] })),
-            _ => Home(profile)
+            _ => await HomeAsync(profile, ct)
         };
         await telegram.ShowCardAsync(actor.ChatId, card, messageId, ct);
     }
 
-    private BotCard Home(ChannelProfile p, string note = "")
+    private async Task<BotCard> HomeAsync(ChannelProfile p, CancellationToken ct, string note = "")
     {
-        var state = p.ChannelId == 0 ? "Канал пока не подключён." :
-            $"{Escape(p.Title)} · {(p.EnabledFrom != null && Available ? "🟢 включено" : "⏸ на паузе")}";
+        var status = "⏸ на паузе";
+        if (p.ChannelId < 0 && p.EnabledFrom != null && Available)
+        {
+            status = await telegram.CheckDiscussionAsync(p.ChannelId, ct) switch
+            {
+                DiscussionAccess.Ready => "🟢 доступ к обсуждениям есть",
+                DiscussionAccess.PrivacyMode => "⚠️ не вижу новые посты\nВключён режим приватности. Назначь меня администратором группы обсуждений с минимальными правами и нажми «Обновить». Повторять /channel on не нужно.",
+                DiscussionAccess.NotMember => "⚠️ меня нет в группе обсуждений\nДобавь меня туда и нажми «Обновить».",
+                DiscussionAccess.CannotSend => "⚠️ не могу писать в обсуждении\nРазреши мне отправлять сообщения в группе и нажми «Обновить».",
+                DiscussionAccess.NoDiscussion => "⚠️ нет привязанной группы\nВ настройках канала открой «Обсуждение» и выбери группу.",
+                DiscussionAccess.NotChannel => "⚠️ указан ID другого чата\nПоставь на паузу и подключи сам канал по пересланному посту.",
+                _ => "🟡 канал сохранён, проверить права не удалось\nДля закрытого канала это возможно. Проверь мои права в группе обсуждений."
+            };
+        }
+        var state = p.ChannelId == 0 ? "Канал пока не подключён." : $"{Escape(p.Title)} · {status}";
         var hint = !Available ? "\nДля публикации нужны включённый /chat и реальный провайдер ИИ." : "";
         if (p.ChannelId < 0 && p.EnabledFrom == null) hint += "\nПри подключении другого канала я забуду старые шутки.";
         if (note.Length > 0) hint += "\n" + note;
         if (p.LastResult.Length > 0) hint += "\nПоследний пост · " + Escape(p.LastResult);
+        var setup = p.ChannelId == 0 ? """
+            1. Добавь меня в группу обсуждений канала. Дай мне видеть все сообщения и писать ответы, например назначь администратором этой группы.
+            2. Перешли мне пост из канала и ответь на него командой <code>/channel on</code>. Можно также указать ID после команды.
+            """ : "Проверяю только новые посты. Старые публикации не комментирую.";
         var card = new BotCard($"""
             💬 <b>Комментатор Деревеньки</b>
             {state}{hint}
 
-            1. Добавь меня в группу обсуждений канала. Дай мне видеть все сообщения и писать ответы, например назначь администратором этой группы.
-            2. Перешли мне пост из канала и ответь на него командой <code>/channel on</code>. Можно также указать ID после команды.
+            {setup}
 
             Новые посты и фото отправлю в ИИ. Максимум один комментарий на пост. Добавь <code>#безбота</code>, чтобы я пропустил публикацию.
             🧪 Для пробы ответь на текст или фото командой <code>/channel test</code>. Шутку увидишь только ты.

@@ -187,6 +187,23 @@ public sealed class ChannelCommentTests : IDisposable
     }
 
     [Fact]
+    public async Task RefreshChecksPrivacyAgainWithoutRebindingTheChannel()
+    {
+        telegram.Access = DiscussionAccess.PrivacyMode;
+        await Bind();
+        var bound = store.Profile();
+        Assert.Contains("режим приватности", telegram.Cards.Last().Text);
+        Assert.DoesNotContain("🟢", telegram.Cards.Last().Text);
+        telegram.Access = DiscussionAccess.Ready;
+        await Click("ch:menu");
+        Assert.Contains("🟢", telegram.Cards.Last().Text);
+        Assert.Equal(bound.EnabledFrom, store.Profile().EnabledFrom);
+        Assert.Equal(bound.Revision, store.Profile().Revision);
+        Assert.Empty(provider.Calls);
+        Assert.Empty(telegram.Comments);
+    }
+
+    [Fact]
     public async Task PrivatePauseAndResumeRespectStaleCardsAndKeepTheLearnedContext()
     {
         await Bind();
@@ -296,6 +313,8 @@ public sealed class ChannelCommentTests : IDisposable
         public List<(long Chat, int Id, string Text)> Comments { get; } = [];
         public List<string> Downloads { get; } = [];
         public bool Reject;
+        public DiscussionAccess Access;
+        public Task<DiscussionAccess> CheckDiscussionAsync(long channelId, CancellationToken ct) => Task.FromResult(Access);
         public Task ShowCardAsync(long chatId, BotCard card, int? editMessageId, CancellationToken ct)
         { Cards.Add(card); return Task.CompletedTask; }
         public Task SendCommentAsync(long discussionId, int postId, string text, CancellationToken ct)
