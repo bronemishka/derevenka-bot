@@ -331,7 +331,7 @@ public sealed class ImageUpdateHandler(ImageOptions options, TelegramOptions bot
         {
             if (channel.IsOwner(actor) && !MarkCallback(key))
             { await telegram.AnswerCallbackAsync(id, Texts.AlreadyHandled, ct); return true; }
-            if (data == "ch:menu" && channel.IsOwner(actor)) await CloseForNavigationAsync(actor, ct);
+            if (data is "ch:menu" or "ch:list" && channel.IsOwner(actor)) await CloseForNavigationAsync(actor, ct);
             await channel.ClickAsync(actor, messageId, data, id, ct);
             return true;
         }

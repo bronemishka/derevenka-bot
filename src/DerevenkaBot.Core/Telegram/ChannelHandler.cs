@@ -42,7 +42,7 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
         var album = String(message, "media_group_id");
         if (album.Length == 0 && part.Text.Length == 0 && part.Image == null) return false;
         return store.Enqueue(source.GetInt64(), group.GetProperty("id").GetInt64(), part,
-            album.Length == 0 ? null : album, date, DateTimeOffset.UtcNow);
+            album.Length == 0 ? null : album, date, DateTimeOffset.UtcNow, sourceTitle: String(channel, "title"));
     }
 
     public async Task CommandAsync(Actor actor, int id, JsonElement message, string prompt, CancellationToken ct)
@@ -52,11 +52,16 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
         var action = pieces.FirstOrDefault()?.ToLowerInvariant() ?? "";
         var arg = pieces.Length == 2 ? pieces[1].Trim() : "";
         var replied = message.TryGetProperty("reply_to_message", out var reply);
-        var profile = store.Profile();
+        var directory = store.Directory();
+        var profile = directory.Selected;
         var note = "";
         switch (action)
         {
+            case "list":
+                await telegram.ShowCardAsync(actor.ChatId, Channels(directory), null, ct);
+                return;
             case "on" when Available:
+            case "off":
                 long channelId;
                 string title;
                 if (arg.Length == 0 && replied && Origin(reply, out var channel))
@@ -65,55 +70,61 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
                     title = String(channel, "title");
                 }
                 else if (long.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out channelId) && channelId < 0)
-                    title = arg;
+                    title = directory.Find(channelId)?.Title ?? arg;
                 else if (arg.Length == 0 && !replied && profile.ChannelId < 0)
                     (channelId, title) = (profile.ChannelId, profile.Title);
                 else
                 {
-                    note = "Перешли в личку оригинальный пост канала и ответь на него <code>/channel on</code>.";
+                    note = "Перешли в личку оригинальный пост канала и ответь на него <code>/channel " + action + "</code>.";
                     break;
                 }
                 if (channelId >= 0) break;
-                if (profile.ChannelId != 0 && profile.ChannelId != channelId && profile.EnabledFrom != null)
-                {
-                    note = "Сначала поставь текущий канал на паузу. При смене канала я забуду старые шутки.";
-                    break;
-                }
-                profile = store.Configure(p => p.ChannelId == channelId
-                    ? p with { EnabledFrom = p.EnabledFrom ?? Now }
-                    : new() { ChannelId = channelId, Title = title, EnabledFrom = Now });
+                if (action == "on")
+                    directory = store.Connect(channelId, title, Now);
+                else if (directory.Find(channelId) is { } target)
+                    directory = store.Configure(target, p => p with { EnabledFrom = null });
+                else note = "Этот канал пока не подключён.";
                 break;
-            case "off":
-                profile = store.Configure(p => p with { EnabledFrom = null });
+            case "about":
+                if (profile.ChannelId == 0) note = "Сначала подключи канал.";
+                else if (arg.Length is 0 or > 400)
+                    note = "Опиши тему и стиль выбранного канала в <code>/channel about текст</code> (до 400 знаков). Очистить — <code>/channel about -</code>.";
+                else directory = store.Configure(profile, p => p with { About = arg == "-" ? "" : arg });
                 break;
             case "test" when chat?.Enabled == true:
                 var sample = replied && arg.Length == 0
                     ? Part(reply, id) : new ChannelPart(id, arg, ImageUpdateHandler.GetFile(message));
+                if (replied && arg.Length == 0 && Origin(reply, out var source))
+                    profile = directory.Find(source.GetProperty("id").GetInt64()) ?? profile;
                 if (sample.Text.Length == 0 && sample.Image == null)
                     note = "Ответь командой <code>/channel test</code> на текст или фото. Можно написать пробный текст после команды.";
                 else if (store.Enqueue(profile.ChannelId, actor.ChatId, sample, null, Now, DateTimeOffset.UtcNow, preview: true))
                 {
-                    await telegram.SendTextAsync(actor.ChatId, id, "🧪 Придумываю шутку. Результат останется в личке.", ct);
+                    var label = profile.ChannelId == 0 ? "" : $" для «{Escape(profile.Title)}»";
+                    await telegram.SendTextAsync(actor.ChatId, id, $"🧪 Придумываю шутку{label}. Результат останется в личке.", ct);
                     return;
                 }
                 break;
             case "memory":
-                if (arg.Length is > 0 and <= 1200)
-                    profile = store.Configure(p => p with { Lore = arg, Recent = [] });
-                await telegram.ShowCardAsync(actor.ChatId, Memory(profile, arg.Length > 1200), null, ct);
+                if (arg.Length is > 0 and <= 1200) directory = store.SetMemory(arg);
+                await telegram.ShowCardAsync(actor.ChatId, Memory(directory, arg.Length > 1200), null, ct);
                 return;
         }
-        await telegram.ShowCardAsync(actor.ChatId, await HomeAsync(profile, ct, note), null, ct);
+        await telegram.ShowCardAsync(actor.ChatId, await HomeAsync(directory, ct, note), null, ct);
     }
 
     public async Task ClickAsync(Actor actor, int messageId, string data, string callback, CancellationToken ct)
     {
         if (!IsOwner(actor)) { await telegram.AnswerCallbackAsync(callback, OwnerRequired, ct); return; }
-        var profile = store.Profile();
+        var directory = store.Directory();
         var parts = data.Split(':');
         var action = parts[1];
-        if (action is "pause" or "resume" or "forget" &&
-            (parts.Length != 3 || !long.TryParse(parts[2], out var revision) || revision != profile.Revision))
+        var target = parts.Length >= 3 && long.TryParse(parts[2], out var channelId) ? directory.Find(channelId) : null;
+        var scoped = action is "pause" or "resume" or "remove" or "delete" or "clear" or "clearok";
+        if (scoped && (target == null || parts.Length != 4 || !long.TryParse(parts[3], out var revision) || revision != target.Revision)
+            || action == "select" && target == null
+            || action == "forgetall" && (parts.Length != 3 || !long.TryParse(parts[2], out var rev) || rev != directory.Revision)
+            || action == "forget")
         {
             await telegram.AnswerCallbackAsync(callback, "Настройки изменились. Открой /channel заново.", ct);
             return;
@@ -121,19 +132,62 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
         await telegram.AnswerCallbackAsync(callback, "👌", ct);
         var card = action switch
         {
-            "pause" => await HomeAsync(store.Configure(p => p with { EnabledFrom = null }), ct),
-            "resume" when Available && profile.ChannelId < 0 => await HomeAsync(store.Configure(p => p with { EnabledFrom = Now }), ct),
-            "memory" => Memory(profile),
-            "confirm" => new BotCard("Забыть все наблюдения и шесть последних шуток? Канал останется подключён.")
-                .Row(new BotButton("Да, забыть", $"ch:forget:{profile.Revision}"), new BotButton("Отмена", "ch:memory")),
-            "forget" => Memory(store.Configure(p => p with { Lore = "", Recent = [] })),
-            _ => await HomeAsync(profile, ct)
+            "list" => Channels(directory, parts.Length == 3 && int.TryParse(parts[2], out var page) ? page : 0),
+            "add" => new BotCard("➕ <b>Подключить канал</b>\n\n" + Setup +
+                "\n\nОстальные каналы продолжат работать. Общие мемы доступны во всех подключённых каналах.")
+                .Row(new BotButton("↩️ К каналам", "ch:list")),
+            "select" => await HomeAsync(store.Select(target!.ChannelId), ct),
+            "pause" => await HomeAsync(store.Configure(target!, p => p with { EnabledFrom = null }), ct),
+            "resume" when Available => await HomeAsync(store.Configure(target!, p => p with { EnabledFrom = p.EnabledFrom ?? Now }), ct),
+            "remove" => Confirm(target!, "Отключить канал и удалить его историю? Общие заметки останутся.", "delete"),
+            "delete" when target!.EnabledFrom == null => Channels(store.Remove(target)),
+            "memory" => Memory(target == null ? directory : store.Select(target.ChannelId)),
+            "clear" => Confirm(target!, "Забыть недавние посты и ответы только здесь? Общие заметки останутся.", "clearok"),
+            "clearok" => Memory(store.Configure(target!, p => p with { Recent = [] })),
+            "confirm" => new BotCard("Стереть общие заметки и историю во всех каналах? Подключения и описания останутся.")
+                .Row(new BotButton("Да, забыть всё", $"ch:forgetall:{directory.Revision}"), new BotButton("Отмена", "ch:memory")),
+            "forgetall" => Memory(store.SetMemory("", forgetRecent: true, expectedRevision: directory.Revision)),
+            _ => await HomeAsync(directory, ct)
         };
         await telegram.ShowCardAsync(actor.ChatId, card, messageId, ct);
     }
 
-    private async Task<BotCard> HomeAsync(ChannelProfile p, CancellationToken ct, string note = "")
+    private static BotCard Confirm(ChannelProfile p, string question, string action) =>
+        new BotCard($"<b>{Escape(p.Title)}</b>\n{question}")
+            .Row(new BotButton("Да", $"ch:{action}:{p.ChannelId}:{p.Revision}"), new BotButton("Отмена", $"ch:select:{p.ChannelId}"));
+
+    private const string Setup = """
+        1. Добавь меня администратором в группу обсуждений канала с минимальными правами.
+        2. Перешли мне пост из этого канала и ответь на него <code>/channel on</code>. Можно также указать ID канала после команды.
+        """;
+
+    private static BotCard Channels(ChannelDirectory directory, int page = 0)
     {
+        const int size = 8;
+        var channels = directory.Channels;
+        var pages = Math.Max(1, (channels.Count + size - 1) / size);
+        page = Math.Clamp(page, 0, pages - 1);
+        var card = new BotCard("📢 <b>Мои каналы</b>\n\n" + (channels.Count == 0 ? Setup :
+            "Выбери канал для настройки. Другие каналы продолжат работать. Галочка отмечает выбранный канал, ⏸ означает паузу."));
+        foreach (var p in channels.Skip(page * size).Take(size))
+        {
+            var marker = (p.ChannelId == directory.SelectedId ? "✓ " : "") + (p.EnabledFrom == null ? "⏸ " : "");
+            card.Row(new BotButton(marker + p.Title, $"ch:select:{p.ChannelId}"));
+        }
+        if (pages > 1)
+        {
+            var buttons = new List<BotButton>();
+            if (page > 0) buttons.Add(new("← Назад", $"ch:list:{page - 1}"));
+            if (page + 1 < pages) buttons.Add(new("Далее →", $"ch:list:{page + 1}"));
+            card.Row(buttons.ToArray());
+        }
+        return card.Row(new BotButton("➕ Подключить канал", "ch:add"), new BotButton("🧠 Память", "ch:memory"))
+            .Row(new BotButton("🏠 Главное меню", "ai:ui:help"));
+    }
+
+    private async Task<BotCard> HomeAsync(ChannelDirectory directory, CancellationToken ct, string note = "")
+    {
+        var p = directory.Selected;
         var status = "⏸ на паузе";
         if (p.ChannelId < 0 && p.EnabledFrom != null && Available)
         {
@@ -150,13 +204,11 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
         }
         var state = p.ChannelId == 0 ? "Канал пока не подключён." : $"{Escape(p.Title)} · {status}";
         var hint = !Available ? "\nДля публикации нужны включённый /chat и реальный провайдер ИИ." : "";
-        if (p.ChannelId < 0 && p.EnabledFrom == null) hint += "\nПри подключении другого канала я забуду старые шутки.";
+        if (p.About.Length > 0) hint += "\nО канале · " + Escape(p.About);
         if (note.Length > 0) hint += "\n" + note;
         if (p.LastResult.Length > 0) hint += "\nПоследний пост · " + Escape(p.LastResult);
-        var setup = p.ChannelId == 0 ? """
-            1. Добавь меня в группу обсуждений канала. Дай мне видеть все сообщения и писать ответы, например назначь администратором этой группы.
-            2. Перешли мне пост из канала и ответь на него командой <code>/channel on</code>. Можно также указать ID после команды.
-            """ : "Проверяю только новые посты. Старые публикации не комментирую.";
+        var setup = p.ChannelId == 0 ? Setup :
+            "Тема и стиль этого канала — <code>/channel about текст</code>. Мемы общие, история постов у каждого канала своя.";
         var card = new BotCard($"""
             💬 <b>Комментатор Деревеньки</b>
             {state}{hint}
@@ -166,22 +218,31 @@ internal sealed class ChannelHandler(ImageDatabase db, ImageOptions options, ITe
             Новые посты и фото отправлю в ИИ. Максимум один комментарий на пост. Добавь <code>#безбота</code>, чтобы я пропустил публикацию.
             🧪 Для пробы ответь на текст или фото командой <code>/channel test</code>. Шутку увидишь только ты.
             """);
-        if (p.EnabledFrom != null) card.Row(new BotButton("⏸ Пауза", $"ch:pause:{p.Revision}"));
-        else if (p.ChannelId < 0 && Available) card.Row(new BotButton("▶️ Включить", $"ch:resume:{p.Revision}"));
-        return card.Row(new BotButton("🧠 Что я запомнил", "ch:memory"), new BotButton("🔄 Обновить", "ch:menu"))
+        var key = $"{p.ChannelId}:{p.Revision}";
+        if (p.EnabledFrom != null) card.Row(new BotButton("⏸ Пауза", $"ch:pause:{key}"));
+        else if (p.ChannelId < 0)
+        {
+            if (Available) card.Row(new BotButton("▶️ Включить", $"ch:resume:{key}"));
+            card.Row(new BotButton("Отключить канал", $"ch:remove:{key}"));
+        }
+        return card.Row(new BotButton($"📢 Каналы ({directory.Channels.Count})", "ch:list"), new BotButton("➕ Добавить", "ch:add"))
+            .Row(new BotButton("🧠 Память", $"ch:memory:{p.ChannelId}"),
+                new BotButton("🔄 Обновить", p.ChannelId < 0 ? $"ch:select:{p.ChannelId}" : "ch:menu"))
             .Row(new BotButton("🏠 Главное меню", "ai:ui:help"));
     }
 
-    private static BotCard Memory(ChannelProfile p, bool tooLong = false)
+    private static BotCard Memory(ChannelDirectory directory, bool tooLong = false)
     {
-        var lore = p.Lore.Length == 0 ? "Пока присматриваюсь к вашим шуткам." : Escape(p.Lore);
-        var recent = p.Recent.Count == 0 ? "" : "\n\n<b>Недавние посты</b>\n" +
+        var p = directory.Selected;
+        var lore = directory.Lore.Length == 0 ? "Пока присматриваюсь к вашим шуткам." : Escape(directory.Lore);
+        var recent = p.Recent.Count == 0 ? "" : $"\n\n<b>Недавние посты · {Escape(p.Title)}</b>\n" +
             string.Join("\n", p.Recent.Select(m => "• " + Escape(m.Post)));
         var warning = tooLong ? "\nТекст длиннее 1200 знаков, изменения не сохранены." : "";
-        return new BotCard($"🧠 <b>Память канала</b>\n{lore}{recent}\n\n" +
-            "Я учусь на постах этого канала. Учитываю до шести последних публикаций и своих реплик. " +
-            "Пробные шутки не запоминаю. Чтобы заменить заметки и очистить недавние посты, напиши " +
-            "<code>/channel memory новый текст</code> (до 1200 знаков)." + warning)
-            .Row(new BotButton("Забыть всё", "ch:confirm"), new BotButton("↩️ Назад", "ch:menu"));
+        var card = new BotCard($"🧠 <b>Общая память всех каналов</b>\n{lore}{recent}\n\n" +
+            "Для каждого канала отдельно помню до шести постов и своих реплик. Пробы не запоминаю. " +
+            "Чтобы заменить общие заметки, напиши <code>/channel memory новый текст</code> (до 1200 знаков)." + warning);
+        if (p.Recent.Count > 0)
+            card.Row(new BotButton("Забыть историю этого канала", $"ch:clear:{p.ChannelId}:{p.Revision}"));
+        return card.Row(new BotButton("Забыть всё", "ch:confirm"), new BotButton("↩️ Назад", "ch:menu"));
     }
 }

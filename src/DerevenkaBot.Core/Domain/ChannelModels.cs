@@ -2,12 +2,24 @@ namespace DerevenkaBot.Core.Domain;
 
 public enum DiscussionAccess { Unknown, Ready, NoDiscussion, NotMember, PrivacyMode, CannotSend, NotChannel }
 
+public sealed class ChannelDirectory
+{
+    public long SelectedId { get; set; }
+    public long Revision { get; set; }
+    public string Lore { get; set; } = "";
+    public List<ChannelProfile> Channels { get; init; } = [];
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ChannelProfile Selected => Find(SelectedId) ?? new();
+    public ChannelProfile? Find(long id) => Channels.Find(p => p.ChannelId == id);
+}
+
 public sealed record ChannelProfile
 {
     public long ChannelId { get; init; }
     public string Title { get; init; } = "";
     public long? EnabledFrom { get; init; }
-    public string Lore { get; init; } = "";
+    public string About { get; init; } = "";
     public List<ChannelMemory> Recent { get; init; } = [];
     public string LastResult { get; init; } = "";
     public long Revision { get; init; }

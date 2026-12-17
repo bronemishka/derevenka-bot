@@ -24,7 +24,7 @@ public sealed class TelegramCommandMenu(ITelegramBotClient client, ImageOptions 
     ];
     private static BotCommand[] OwnerCommands =>
     [
-        new() { Command = "channel", Description = "Комментарии под постами · подключение, проба и память" },
+        new() { Command = "channel", Description = "Мои каналы · комментарии, стиль и общая память" },
         new() { Command = "ai_allow", Description = "Выдать доступ: ID друга или ответ на его сообщение" },
         new() { Command = "ai_revoke", Description = "Отозвать доступ: ID друга или ответ на его сообщение" },
         new() { Command = "ai_access", Description = "Посмотреть выданные разрешения" },

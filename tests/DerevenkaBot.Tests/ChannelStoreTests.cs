@@ -19,7 +19,7 @@ public sealed class ChannelStoreTests : IDisposable
         db.Migrate();
         db.Migrate();
         store = new ChannelStore(db, 1);
-        store.Configure(p => p with { ChannelId = -1, EnabledFrom = now.ToUnixTimeSeconds() });
+        store.Connect(-1, "Основной", now.ToUnixTimeSeconds());
     }
 
     private bool Add(int id, string? album = null, int delay = 0) =>
@@ -52,27 +52,89 @@ public sealed class ChannelStoreTests : IDisposable
     [Fact]
     public void LearningIsBoundedAndIsolatedByOwnerAndSettingsRevision()
     {
-        var revision = store.Profile().Revision;
-        for (var i = 0; i < 10; i++) store.Finish(revision, "ok", new("шутка" + i, "фото" + i, "память" + i));
-        store.Finish(revision, "ok", new("последняя", "ещё фото", ""));
-        var remembered = new ChannelStore(new(options), 1).Profile();
+        var original = store.Directory().Selected;
+        for (var i = 0; i < 10; i++) store.Finish(original, "ok", new("шутка" + i, "фото" + i, "память" + i));
+        store.Finish(original, "ok", new("последняя", "ещё фото", ""));
+        var remembered = new ChannelStore(new(options), 1).Directory();
         Assert.Equal("память9", remembered.Lore);
-        Assert.Equal(6, remembered.Recent.Count);
-        Assert.Equal("фото5", remembered.Recent.First().Post);
-        Assert.Empty(new ChannelStore(new(options), 2).Profile().Recent);
-        store.Configure(p => p with { Lore = "", Recent = [] });
-        store.Finish(revision, "stale", new("шутка", "фото", "заметка"));
-        Assert.Empty(store.Profile().Lore);
-        Assert.Empty(store.Profile().Recent);
+        Assert.Equal(6, remembered.Selected.Recent.Count);
+        Assert.Equal("фото5", remembered.Selected.Recent.First().Post);
+        Assert.Empty(new ChannelStore(new(options), 2).Directory().Selected.Recent);
+        store.SetMemory("", forgetRecent: true);
+        store.Finish(original, "stale", new("шутка", "фото", "заметка"));
+        Assert.Empty(store.Directory().Lore);
+        Assert.Empty(store.Directory().Selected.Recent);
+    }
+
+    [Fact]
+    public void UpgradeKeepsTheOriginalSubscriptionLoreHistoryAndQueuedPost()
+    {
+        Assert.True(Add(60));
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+                   $"Data Source={Path.Combine(options.StoragePath, "images.db")}"))
+        {
+            connection.Open();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM ImageSchema WHERE Version=12;
+                UPDATE ChannelProfiles SET Payload='{"ChannelId":-1,"Title":"Родной","EnabledFrom":123,"Lore":"старый мем","Recent":[{"Post":"кот","Comment":"босс"}],"LastResult":"успех","Revision":7}' WHERE OwnerId=1;
+                INSERT INTO ChannelProfiles(OwnerId,Payload) VALUES(2,'{"ChannelId":0,"Lore":"запас","Revision":1}');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        var db = new ImageDatabase(options);
+        db.Migrate();
+        var second = store.Connect(-3, "Другой", now.ToUnixTimeSeconds()).Selected;
+        db.Migrate();
+        var state = store.Directory();
+        Assert.Equal(2, state.Channels.Count);
+        Assert.Equal(-3, state.SelectedId);
+        Assert.Equal("старый мем", state.Lore);
+        Assert.Empty(second.Recent);
+        var job = store.Claim(now);
+        Assert.NotNull(job);
+        Assert.Equal(-1, job.Value.Profile.ChannelId);
+        Assert.Equal("Родной", job.Value.Profile.Title);
+        Assert.Equal(123, job.Value.Profile.EnabledFrom);
+        Assert.Equal("успех", job.Value.Profile.LastResult);
+        Assert.Equal(7, job.Value.Profile.Revision);
+        Assert.Equal(new ChannelMemory("кот", "босс"), Assert.Single(job.Value.Profile.Recent));
+        var empty = new ChannelStore(db, 2).Directory();
+        Assert.Empty(empty.Channels);
+        Assert.Equal("запас", empty.Lore);
+    }
+
+    [Fact]
+    public void PauseAndRemoveOnlyAffectJobsOfThatChannelEvenWhenReconnected()
+    {
+        var since = now.ToUnixTimeSeconds();
+        var original = store.Directory().Selected;
+        Assert.True(Add(7, "album"));
+        var other = store.Connect(-3, "Второй", since).Selected;
+        Assert.True(store.Enqueue(-3, -4, new(7, "текст", null), "album", since, now));
+        var paused = store.Configure(original, p => p with { EnabledFrom = null }).Selected;
+        Assert.True(store.IsCurrent(other));
+        Assert.False(store.IsCurrent(original));
+        store.Remove(paused);
+        Assert.Equal(-3, store.Directory().SelectedId);
+        var fresh = store.Connect(-1, "Вернулся", since).Selected;
+        Assert.False(store.IsCurrent(original));
+        Assert.True(store.IsCurrent(fresh));
+        store.Finish(original, "старый ответ", new("шутка", "описание", "устарело"));
+        Assert.Empty(store.Directory().Lore);
+        var claimed = store.Claim(now.AddSeconds(5));
+        Assert.NotNull(claimed);
+        Assert.Equal(-3, claimed.Value.Post.ChannelId);
+        Assert.Null(store.Claim(now.AddSeconds(5)));
     }
 
     [Fact]
     public void PausingClearsPendingPostsAndOldPostsDoNotCatchUp()
     {
         Assert.True(Add(1));
-        store.Configure(p => p with { EnabledFrom = null });
+        store.Configure(store.Directory().Selected, p => p with { EnabledFrom = null });
         Assert.False(Add(2));
-        store.Configure(p => p with { EnabledFrom = now.ToUnixTimeSeconds() + 1 });
+        store.Configure(store.Directory().Selected, p => p with { EnabledFrom = now.ToUnixTimeSeconds() + 1 });
         Assert.False(Add(3));
         Assert.Null(store.Claim(now.AddMinutes(1)));
     }

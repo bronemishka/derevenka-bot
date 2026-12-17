@@ -60,7 +60,7 @@ public sealed class ChannelCommentTests : IDisposable
     {
         var forward = new { message_id = 10, forward_origin = new { type = "channel", chat = Channel, message_id = 3 } };
         Assert.True(await Command("/channel@TestBot on", forward));
-        Assert.Equal(-10001, store.Profile().ChannelId);
+        Assert.Equal(-10001, store.Directory().Selected.ChannelId);
         Assert.Contains("Свои &lt;3", telegram.Cards.Last().Text);
     }
 
@@ -84,7 +84,7 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.False(await Send(Post(1)));
         Assert.False(await Command("/channel on -10001", user: 2));
         Assert.False(await Command("/channel on -10001", inGroup: true));
-        Assert.Null(store.Profile().EnabledFrom);
+        Assert.Null(store.Directory().Selected.EnabledFrom);
         await Bind();
         var other = Post(2);
         other["sender_chat"] = new { id = -333, type = "channel" };
@@ -139,8 +139,8 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.True(await Command("/channel test", Post(80, "Фото", "номер1")));
         Assert.True(await worker.ProcessOneAsync(default));
         Assert.Empty(telegram.Comments);
-        Assert.Empty(store.Profile().Recent);
-        Assert.Empty(store.Profile().Lore);
+        Assert.Empty(store.Directory().Selected.Recent);
+        Assert.Empty(store.Directory().Lore);
         Assert.Equal("номер1", Assert.Single(telegram.Downloads));
         Assert.All(telegram.Text, t => Assert.Equal(1, t.Chat));
         Assert.Contains("я уже в куртке", telegram.Text.Last().Body);
@@ -160,18 +160,18 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.Contains("Секрет памяти", telegram.Cards.Last().Text);
         await Command("/channel memory Кот <директор>");
         Assert.Contains("Кот &lt;директор&gt;", telegram.Cards.Last().Text);
-        Assert.Empty(store.Profile().Recent);
+        Assert.Single(store.Directory().Selected.Recent);
         await Click("ch:confirm");
         var forget = telegram.Cards.Last().Rows[0][0].Action!;
         await Click(forget, 2);
-        Assert.Equal("Кот <директор>", store.Profile().Lore);
+        Assert.Equal("Кот <директор>", store.Directory().Lore);
         await Click(forget);
-        Assert.Empty(store.Profile().Lore);
-        Assert.NotNull(store.Profile().EnabledFrom);
+        Assert.Empty(store.Directory().Lore);
+        Assert.NotNull(store.Directory().Selected.EnabledFrom);
     }
 
     [Fact]
-    public async Task PauseDuringGenerationCancelsCommentAndChangingChannelCannotTransferMemory()
+    public async Task PauseDuringGenerationCancelsCommentButKeepsCommonMemoryForNewChannels()
     {
         await Bind();
         await Command("/channel memory старый мем");
@@ -179,11 +179,122 @@ public sealed class ChannelCommentTests : IDisposable
         await Send(Post(22));
         Assert.True(await worker.ProcessOneAsync(default));
         Assert.Empty(telegram.Comments);
-        Assert.Empty(store.Profile().Recent);
+        Assert.Empty(store.Directory().Selected.Recent);
         Assert.False(await Send(Post(23)));
         await Command("/channel on -333");
-        Assert.Empty(store.Profile().Lore);
+        Assert.Equal("старый мем", store.Directory().Lore);
         Assert.False(await Send(Post(24)));
+    }
+
+    [Fact]
+    public async Task ThreeChannelsUseSharedJokesButEachGetsItsOwnTitleTopicHistoryAndReplyTarget()
+    {
+        await Bind();
+        await Command("/channel about фото животных");
+        await Send(Post(72, "Новый директор"));
+        Assert.True(await worker.ProcessOneAsync(default));
+        await Command("/channel on", new { message_id = 17, forward_origin = new
+            { type = "channel", chat = new { type = "channel", id = -333, title = "Техно" } } });
+        await Command("/channel about собираем компьютеры");
+        var pc = Post(72, "Новое железо");
+        pc["sender_chat"] = new { id = -333, type = "channel", title = "Техно" };
+        pc["chat"] = new { id = -444, type = "supergroup" };
+        Assert.True(await Send(pc));
+        await Command("/channel on -555");
+        await Command("/channel list");
+        var channels = telegram.Cards.Last().Rows.SelectMany(row => row)
+            .Where(b => b.Action?.StartsWith("ch:select:") == true).ToArray();
+        Assert.Equal(3, channels.Length);
+        Assert.Equal(-555, store.Directory().SelectedId);
+        provider.Result = new("Вентилятор хороший. У соседей уже сдуло бельё.", "сборка ПК", "Общая шутка");
+        provider.BeforeReply = () => Click(channels.First().Action!);
+        Assert.True(await worker.ProcessOneAsync(default));
+        Assert.Equal(-10001, store.Directory().SelectedId);
+        var context = provider.Calls[1][0].Content;
+        Assert.Contains("Техно", context);
+        Assert.Contains("собираем компьютеры", context);
+        Assert.Contains("Секрет памяти", context);
+        Assert.DoesNotContain("кот на стуле", context);
+        Assert.DoesNotContain("фото животных", context);
+        Assert.DoesNotContain("в куртке", context);
+        Assert.Equal(-444, telegram.Comments.Last().Chat);
+        Assert.Equal(72, telegram.Comments.Last().Id);
+        Assert.Single(store.Directory().Find(-333)!.Recent);
+        Assert.Empty(store.Directory().Find(-555)!.Recent);
+
+        provider.BeforeReply = null;
+        provider.Result = new("Директор вернулся. Опять хочет корм.", "кот вернулся", "");
+        Assert.True(await Send(Post(74)));
+        Assert.True(await worker.ProcessOneAsync(default));
+        var first = provider.Calls.Last()[0].Content;
+        Assert.Contains("Общая шутка", first);
+        Assert.Contains("фото животных", first);
+        Assert.Contains("кот на стуле", first);
+        Assert.DoesNotContain("сборка ПК", first);
+        Assert.Equal(-10002, telegram.Comments.Last().Chat);
+        Assert.Equal(3, telegram.Comments.Count);
+    }
+
+    [Fact]
+    public async Task NumericBindingLearnsTheRealChannelTitleAndPublishesOneLongerReply()
+    {
+        await Command("/channel on -10001");
+        var comment = "Провода ты уложил так аккуратно, что я уже начал подозревать, что компьютер работает на честном слове. " +
+            "Потом заметил тот одинокий шнур, который срезал путь прямо через материнку. Сразу видно местного.";
+        provider.Result = new(comment, "фото сборки", "");
+        Assert.True(await Send(Post(87, "Собрал ПК")));
+        Assert.True(await worker.ProcessOneAsync(default));
+        Assert.Equal("Свои <3", store.Directory().Selected.Title);
+        Assert.Contains("Свои <3", Assert.Single(provider.Calls)[0].Content);
+        Assert.Equal(comment, Assert.Single(telegram.Comments).Text);
+        Assert.Contains("2–3 предложений", provider.Instructions);
+        Assert.Contains("followup", provider.Instructions);
+    }
+
+    [Fact]
+    public async Task ScopedButtonsAndForwardedPreviewDoNotUseTheLastOpenedChannel()
+    {
+        await Bind();
+        var pauseOriginal = telegram.Cards.Last().Rows[0][0].Action!;
+        await Command("/channel on -333");
+        await Command("/channel test", Post(80, "тестируем"));
+        Assert.True(await worker.ProcessOneAsync(default));
+        Assert.Contains("Свои", provider.Calls.Single()[0].Content);
+        Assert.Empty(telegram.Comments);
+        Assert.Equal(-333, store.Directory().SelectedId);
+        await Click(pauseOriginal);
+        Assert.Null(store.Directory().Find(-10001)!.EnabledFrom);
+        Assert.NotNull(store.Directory().Find(-333)!.EnabledFrom);
+        var remove = telegram.Cards.Last().Rows.SelectMany(row => row).Single(b => b.Action!.StartsWith("ch:remove:"));
+        await Click(remove.Action!);
+        var confirm = telegram.Cards.Last().Rows[0][0].Action!;
+        await Click(confirm, user: 2);
+        Assert.Equal(2, store.Directory().Channels.Count);
+        await Click(confirm);
+        Assert.Equal(-333, Assert.Single(store.Directory().Channels).ChannelId);
+        Assert.False(await Send(Post(88)));
+    }
+
+    [Fact]
+    public async Task LocalResetRetainsSharedMemoryAndOtherChannelHistory()
+    {
+        await Bind();
+        await Send(Post(101));
+        await worker.ProcessOneAsync(default);
+        await Command("/channel on -333");
+        store.Finish(store.Directory().Selected, "ok", new("шутка", "история", ""));
+        await Click("ch:memory:-10001");
+        var clear = telegram.Cards.Last().Rows.SelectMany(row => row).Single(b => b.Action!.StartsWith("ch:clear:"));
+        await Click(clear.Action!);
+        await Click(telegram.Cards.Last().Rows[0][0].Action!);
+        var state = store.Directory();
+        Assert.Empty(state.Find(-10001)!.Recent);
+        Assert.Single(state.Find(-333)!.Recent);
+        Assert.Equal("Секрет памяти", state.Lore);
+        await Click("ch:confirm");
+        await Click(telegram.Cards.Last().Rows[0][0].Action!);
+        Assert.Empty(store.Directory().Lore);
+        Assert.All(store.Directory().Channels, p => Assert.Empty(p.Recent));
     }
 
     [Fact]
@@ -191,14 +302,14 @@ public sealed class ChannelCommentTests : IDisposable
     {
         telegram.Access = DiscussionAccess.PrivacyMode;
         await Bind();
-        var bound = store.Profile();
+        var bound = store.Directory().Selected;
         Assert.Contains("режим приватности", telegram.Cards.Last().Text);
         Assert.DoesNotContain("🟢", telegram.Cards.Last().Text);
         telegram.Access = DiscussionAccess.Ready;
         await Click("ch:menu");
         Assert.Contains("🟢", telegram.Cards.Last().Text);
-        Assert.Equal(bound.EnabledFrom, store.Profile().EnabledFrom);
-        Assert.Equal(bound.Revision, store.Profile().Revision);
+        Assert.Equal(bound.EnabledFrom, store.Directory().Selected.EnabledFrom);
+        Assert.Equal(bound.Revision, store.Directory().Selected.Revision);
         Assert.Empty(provider.Calls);
         Assert.Empty(telegram.Comments);
     }
@@ -211,13 +322,13 @@ public sealed class ChannelCommentTests : IDisposable
         await worker.ProcessOneAsync(default);
         var pause = telegram.Cards.Last().Rows[0][0].Action!;
         await Click(pause);
-        Assert.Null(store.Profile().EnabledFrom);
+        Assert.Null(store.Directory().Selected.EnabledFrom);
         Assert.False(await Send(Post(31)));
         var resume = telegram.Cards.Last().Rows[0][0].Action!;
         await Click(resume);
         await Click(pause);
-        Assert.NotNull(store.Profile().EnabledFrom);
-        Assert.Equal("Секрет памяти", store.Profile().Lore);
+        Assert.NotNull(store.Directory().Selected.EnabledFrom);
+        Assert.Equal("Секрет памяти", store.Directory().Lore);
         Assert.True(await Send(Post(32)));
     }
 
@@ -235,7 +346,7 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.Equal("broken", Assert.Single(telegram.Downloads));
         Assert.Empty(provider.Calls);
         Assert.Empty(telegram.Comments);
-        Assert.Contains("картинку", store.Profile().LastResult);
+        Assert.Contains("картинку", store.Directory().Selected.LastResult);
     }
 
     [Fact]
@@ -268,7 +379,7 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.True(await worker.ProcessOneAsync(default));
         Assert.Empty(telegram.Comments);
         Assert.Empty(telegram.Text);
-        Assert.Empty(store.Profile().Recent);
+        Assert.Empty(store.Directory().Selected.Recent);
     }
 
     [Fact]
@@ -281,8 +392,8 @@ public sealed class ChannelCommentTests : IDisposable
         Assert.False(await worker.ProcessOneAsync(default));
         Assert.Single(provider.Calls);
         Assert.Empty(telegram.Text);
-        Assert.Empty(store.Profile().Recent);
-        Assert.Contains("права", store.Profile().LastResult);
+        Assert.Empty(store.Directory().Selected.Recent);
+        Assert.Contains("права", store.Directory().Selected.LastResult);
     }
 
     public void Dispose()
@@ -295,11 +406,13 @@ public sealed class ChannelCommentTests : IDisposable
     private sealed class Provider : IChatProvider
     {
         public List<IReadOnlyList<ChatMessage>> Calls { get; } = [];
+        public string Instructions { get; private set; } = "";
         public ChannelReaction Result = new("Пост хуйня, я уже в куртке.", "кот на стуле", "Секрет памяти");
         public Func<Task>? BeforeReply;
         public Task<string> ReplyAsync(IReadOnlyList<ChatMessage> messages, CancellationToken ct) => throw new NotSupportedException();
         public async Task<ChannelReaction> CommentAsync(string instructions, IReadOnlyList<ChatMessage> post, CancellationToken ct)
         {
+            Instructions = instructions;
             Calls.Add(post);
             if (BeforeReply != null) await BeforeReply();
             return Result;

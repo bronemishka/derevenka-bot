@@ -29,7 +29,7 @@ public sealed class ChannelCommentWorker(ImageDatabase db, ImageOptions images, 
     {
         if (!images.Enabled || !chat.Enabled || images.OwnerUserId <= 0 ||
             store.Claim(now ?? DateTimeOffset.UtcNow) is not { } job) return false;
-        var (post, profile) = job;
+        var (post, profile, lore) = job;
         var caption = post.Caption;
         var stage = "Не удалось получить картинку.";
         try
@@ -51,13 +51,13 @@ public sealed class ChannelCommentWorker(ImageDatabase db, ImageOptions images, 
                 messages.Add(new("user", $"Кадр {messages.Count + 1}") { Image = new(png.Bytes, "image/png") });
             }
             var limited = caption.Length <= chat.MaxInputCharacters ? caption : caption[..chat.MaxInputCharacters];
-            messages.Insert(0, new("user", ChannelVoice.Context(profile, limited, messages.Count)));
-            if (store.Profile().Revision != profile.Revision) return true;
+            messages.Insert(0, new("user", ChannelVoice.Context(profile, lore, limited, messages.Count)));
+            if (!store.IsCurrent(profile)) return true;
             stage = "Не удалось получить ответ от модели.";
             var reaction = await provider.CommentAsync(ChannelVoice.Instructions(), messages, timeout.Token);
             timeout.Token.ThrowIfCancellationRequested();
             // Pause, rebind or forget while a paid request was in progress also cancels publication and learning.
-            if (store.Profile().Revision != profile.Revision) return true;
+            if (!store.IsCurrent(profile)) return true;
             var ok = ChannelVoice.Publishable(reaction.Comment, profile);
             if (post.Preview)
             {
@@ -68,18 +68,18 @@ public sealed class ChannelCommentWorker(ImageDatabase db, ImageOptions images, 
             }
             if (!ok)
             {
-                store.Finish(profile.Revision, "Пропустил пост без подходящей шутки.");
+                store.Finish(profile, "Пропустил пост без подходящей шутки.");
                 return true;
             }
             stage = "Не получилось отправить комментарий. Проверь права бота в обсуждении и доступность поста.";
             await telegram.SendCommentAsync(post.ChatId, post.ReplyId, reaction.Comment, ct);
-            store.Finish(profile.Revision, "Комментарий опубликован.", reaction);
+            store.Finish(profile, "Комментарий опубликован.", reaction);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             logger.LogWarning("Channel comment unavailable: {Type}", ex.GetType().Name);
             if (post.Preview) await telegram.SendTextAsync(post.ChatId, post.ReplyId, stage, ct);
-            else store.Finish(profile.Revision, stage);
+            else store.Finish(profile, stage);
         }
         return true;
     }

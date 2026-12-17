@@ -268,7 +268,7 @@ public sealed class TelegramGateway(ITelegramBotClient client, ImageOptions imag
             rows.Add([Button("📊 Статистика", "ai:ui:usage"), Button("🪪 Мой ID", "ai:ui:id")]);
             rows.Add([Button("🗂 История и данные", "ai:ui:privacy"), Button("🆕 Начать заново", "ai:ui:reset")]);
             if (isOwner && actor.IsPrivate)
-                rows.Add([Button("🔑 Управление доступом", "ai:ui:access"), Button("📢 Мой канал", "ch:menu")]);
+                rows.Add([Button("🔑 Управление доступом", "ai:ui:access"), Button("📢 Мои каналы", "ch:list")]);
         }
         else
         {

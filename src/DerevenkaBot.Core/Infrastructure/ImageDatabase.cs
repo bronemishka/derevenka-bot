@@ -91,6 +91,14 @@ public sealed class ImageDatabase(ImageOptions options)
                 PRIMARY KEY(OwnerId,PostKey));
             CREATE INDEX IF NOT EXISTS IX_ChannelPosts_Pending ON ChannelPosts(OwnerId,Due) WHERE Payload IS NOT NULL;
             INSERT OR IGNORE INTO ImageSchema VALUES(11);
+            UPDATE ChannelProfiles SET Payload=json_object(
+                'SelectedId',coalesce(json_extract(Payload,'$.ChannelId'),0),
+                'Revision',coalesce(json_extract(Payload,'$.Revision'),0),
+                'Lore',coalesce(json_extract(Payload,'$.Lore'),''),
+                'Channels',json(CASE WHEN json_extract(Payload,'$.ChannelId')<0
+                    THEN json_array(json_remove(Payload,'$.Lore')) ELSE '[]' END))
+            WHERE json_type(Payload,'$.Channels') IS NULL;
+            INSERT OR IGNORE INTO ImageSchema VALUES(12);
             """;
         command.ExecuteNonQuery();
         tx.Commit();
