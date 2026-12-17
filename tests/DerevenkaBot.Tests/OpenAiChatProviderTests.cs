@@ -23,17 +23,35 @@ public sealed class OpenAiChatProviderTests
             var format = body.GetProperty("text").GetProperty("format");
             Assert.Equal("json_schema", format.GetProperty("type").GetString());
             Assert.True(format.GetProperty("strict").GetBoolean());
+            Assert.Contains(format.GetProperty("schema").GetProperty("required").EnumerateArray(),
+                key => key.GetString() == "followup");
             Assert.False(format.GetProperty("schema").GetProperty("additionalProperties").GetBoolean());
             var input = body.GetProperty("input");
             Assert.Equal("пост", input[0].GetProperty("content").GetString());
             Assert.Equal("input_image", input[1].GetProperty("content")[1].GetProperty("type").GetString());
-            return Response("""{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"comment\":\"шутка\",\"memory\":\"мем\",\"summary\":\"деталь\"}"}]}]}""");
+            return Response("""{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"comment\":\" У меня кот занял кресло. \",\"followup\":\" Не мешайте директору работать. \",\"memory\":\"мем\",\"summary\":\"деталь\"}"}]}]}""");
         })) { BaseAddress = new("https://api.openai.com/v1/") };
         var provider = new OpenAiChatProvider(http, new(), new());
         var reaction = await provider.CommentAsync("комментатор",
             [new("user", "пост"), new("user", "кадр") { Image = new([1], "image/png") }], default);
-        Assert.Equal(new ChannelReaction("шутка", "деталь", "мем"), reaction);
+        Assert.Equal(new ChannelReaction("У меня кот занял кресло. Не мешайте директору работать.", "деталь", "мем"), reaction);
         Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("Только начало.", "")]
+    [InlineData("", "Только конец.")]
+    [InlineData("Повтор.", "Повтор.")]
+    public async Task SilentOrIncompleteCommentsStayPrivate(string comment, string followup)
+    {
+        var text = JsonSerializer.Serialize(new { comment, followup, summary = "пост", memory = "мем" });
+        var result = JsonSerializer.Serialize(new { output = new[] { new { type = "message",
+            content = new[] { new { type = "output_text", text } } } } });
+        using var http = new HttpClient(new Stub(_ => Task.FromResult(Response(result))))
+            { BaseAddress = new("https://api.openai.com/v1/") };
+        var response = await new OpenAiChatProvider(http, new(), new()).CommentAsync("тест", [new("user", "пост")], default);
+        Assert.Empty(response.Comment);
     }
 
     [Theory]

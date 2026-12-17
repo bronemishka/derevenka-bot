@@ -23,8 +23,12 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
             schema = new
             {
                 type = "object", additionalProperties = false,
-                properties = new { comment = new { type = "string" }, summary = new { type = "string" }, memory = new { type = "string" } },
-                required = new[] { "comment", "summary", "memory" }
+                properties = new
+                {
+                    comment = new { type = "string" }, followup = new { type = "string" },
+                    summary = new { type = "string" }, memory = new { type = "string" }
+                },
+                required = new[] { "comment", "followup", "summary", "memory" }
             }
         };
         var result = await RespondAsync(post, _ => { }, ct, instructions, "comment_refused", format);
@@ -32,7 +36,11 @@ public sealed class OpenAiChatProvider(HttpClient http, ImageOptions images, Cha
         {
             using var json = JsonDocument.Parse(result);
             string Field(string name) => json.RootElement.GetProperty(name).GetString()?.Trim() ?? throw new JsonException();
-            return new(Field("comment"), Field("summary"), Field("memory"));
+            var start = Field("comment");
+            var end = Field("followup");
+            var comment = start.Length == 0 || end.Length == 0 || start.Equals(end, StringComparison.OrdinalIgnoreCase)
+                ? "" : $"{start} {end}".ReplaceLineEndings(" ");
+            return new(comment, Field("summary"), Field("memory"));
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         { throw new ProviderException("comment_invalid_response"); }
